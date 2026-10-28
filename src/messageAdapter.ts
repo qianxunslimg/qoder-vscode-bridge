@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type { SDKUserMessage } from '@qoder-ai/qoder-agent-sdk';
 import { compactPromptEntries, type PromptEntry } from './promptPolicy.js';
+import { todoPromptContext } from './todoSync.js';
 import {
   imageDataFromUnknown,
   renderActiveEditorReference,
@@ -191,6 +192,7 @@ export function messagesToPrompt(
     '',
     activeEditorReference && !hasExplicitReference ? activeEditorReference : '',
     transcript,
+    todoPromptContext(messages),
   ].join('\n');
 
   if (images.length === 0) {

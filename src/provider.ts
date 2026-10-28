@@ -43,6 +43,12 @@ import {
 } from './nativeToolPolicy.js';
 import { waitForSdkMessage } from './sdkIdleTimeout.js';
 import { TokenStore } from './tokenStore.js';
+import {
+  createTodoSyncCall,
+  inspectTodoState,
+  todoSyncResult,
+  withoutTodoSync,
+} from './todoSync.js';
 
 const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
 const FALLBACK_CACHE_TTL_MS = 5 * 1000;
@@ -305,6 +311,8 @@ export class QoderModelProvider
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
     token: vscode.CancellationToken,
   ): Promise<void> {
+    const todoSync = todoSyncResult(messages);
+    if (todoSync?.phase === 'restore') messages = withoutTodoSync(messages);
     const pat = await this.tokenStore.get();
     if (!pat) {
       throw new Error(
@@ -329,6 +337,20 @@ export class QoderModelProvider
     const config = readConfig();
     const diagnostics = new BridgeDiagnostics(config.debugLogging);
     diagnostics.event('request_started', { status: 'started', model: model.id });
+    if (token.isCancellationRequested) throw new Error('Qoder request cancelled.');
+    if (todoSync) {
+      diagnostics.event('todo_sync_returned', { status: todoSync.phase, isError: !todoSync.success });
+      if (todoSync.phase === 'finish') {
+        // Pre-release sessions can replay this callback after an upgrade.
+        // Copilot treats an empty provider response as a retryable error.
+        progress.report(new vscode.LanguageModelTextPart(
+          todoSync.success ? '任务状态已同步。' : '任务状态同步失败。',
+        ));
+        return;
+      }
+    }
+    const todoState = config.nativeToolLoop && options.tools?.some((tool) => tool.name === 'manage_todo_list')
+      ? inspectTodoState(messages) : undefined;
     const activity = config.showActivity ? new QoderActivityTracker() : undefined;
     const modelOverride = config.modelOverrides[model.id];
     const modelOptions = buildModelQueryOptions(model, {
@@ -403,6 +425,11 @@ export class QoderModelProvider
     }
 
     if (config.nativeToolLoop && hasNativeToolLoopTools(options.tools)) {
+      if (!todoSync && !nativeToolResult && todoState?.restore) {
+        progress.report(createTodoSyncCall(todoState.restore, 'restore'));
+        diagnostics.event('todo_sync_requested', { status: 'restore', todoCount: todoState.restore.length });
+        return;
+      }
       await this.startNativeSession(
         pat,
         workspaceFolder.uri.fsPath,

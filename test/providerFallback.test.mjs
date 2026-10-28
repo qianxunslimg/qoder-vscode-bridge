@@ -187,3 +187,35 @@ test('native session isolates its MCP tools from local Qoder settings', async ()
   assert.deepEqual(Object.keys(queryOptions.mcpServers), ['qoder-vscode-bridge']);
   await session.close();
 });
+
+test('a rebuilt native Todo session ends with its SDK answer instead of an extra tool callback', async () => {
+  const todoList = [{ id: 1, title: 'Read the package manifest', status: 'completed' }];
+  const todoCall = new vscode.LanguageModelToolCallPart('qoder-native-todo', 'manage_todo_list', { todoList });
+  const readCall = new vscode.LanguageModelToolCallPart('qoder-native-read', 'read_file', { filePath: 'README.md' });
+  const messages = [
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Read and summarize the plugin.')] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [todoCall] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(todoCall.callId,
+      [new vscode.LanguageModelTextPart('Successfully wrote todo list')])] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [readCall] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(readCall.callId,
+      [new vscode.LanguageModelTextPart('Plugin documentation')])] },
+  ];
+  makeQuery = () => ({
+    async *[Symbol.asyncIterator]() {
+      yield { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'All requested work is complete.' } } };
+      yield { type: 'result', subtype: 'success', result: 'All requested work is complete.', errors: [] };
+    },
+    async close() {},
+  });
+  const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
+  const output = [];
+  try {
+    await provider.provideLanguageModelChatResponse(model, messages, {
+      tools: [{ name: 'manage_todo_list', description: 'Manage the todo list.', inputSchema: { type: 'object' } }],
+    }, { report(part) { output.push(part); } }, token);
+    assert.deepEqual(output.map((part) => part.value), ['All requested work is complete.']);
+    assert.ok(output.every((part) => part instanceof vscode.LanguageModelTextPart));
+    assert.equal(provider.nativeSessions.size, 0);
+  } finally { provider.dispose(); }
+});
