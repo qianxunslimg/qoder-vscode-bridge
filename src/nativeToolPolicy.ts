@@ -4,7 +4,7 @@ export interface NativeToolDescriptor {
   readonly inputSchema?: object;
 }
 
-const MAX_TOOL_DESCRIPTION_CHARS = 240;
+const MAX_TOOL_DESCRIPTION_CHARS = 4096;
 
 // Copilot orders its built-in coding tools before optional provider tools, but
 // extensions can add dozens of extra entries. Keep the tools that make up a
@@ -23,6 +23,7 @@ const CORE_TOOL_NAMES = new Set([
   'file_search',
   'grep_search',
   'get_errors',
+  'get_terminal_output',
   'insert_edit_into_file',
   'list_dir',
   'manage_todo_list',
@@ -30,6 +31,8 @@ const CORE_TOOL_NAMES = new Set([
   'read_file',
   'replace_string_in_file',
   'run_in_terminal',
+  'send_to_terminal',
+  'kill_terminal',
   'runSubagent',
   'view_image',
   'vscode_askQuestions',
@@ -43,7 +46,10 @@ function compactDescription(name: string, description: string): string {
   if (value.length <= MAX_TOOL_DESCRIPTION_CHARS) {
     return value;
   }
-  return `${value.slice(0, MAX_TOOL_DESCRIPTION_CHARS - 1).trimEnd()}…`;
+  const omitted = ' … ';
+  const head = Math.floor((MAX_TOOL_DESCRIPTION_CHARS - omitted.length) * 0.75);
+  const tail = MAX_TOOL_DESCRIPTION_CHARS - omitted.length - head;
+  return value.slice(0, head).trimEnd() + omitted + value.slice(-tail).trimStart();
 }
 
 /** Select a bounded, deterministic tool set while retaining core coding tools. */
@@ -78,5 +84,9 @@ export function selectNativeTools(
   }
 
   const boundedLimit = Math.max(1, Math.floor(limit));
-  return [...core, ...optional].slice(0, boundedLimit);
+  const terminal = core.filter((tool) =>
+    tool.name === 'run_in_terminal' || tool.name === 'get_terminal_output');
+  const otherCore = core.filter((tool) =>
+    tool.name !== 'run_in_terminal' && tool.name !== 'get_terminal_output');
+  return [...terminal, ...otherCore, ...optional].slice(0, boundedLimit);
 }

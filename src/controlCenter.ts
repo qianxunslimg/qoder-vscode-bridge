@@ -223,6 +223,35 @@ export class QoderControlCenter implements vscode.Disposable {
     this.latestState = undefined;
   }
 
+  public accountChanged(): void {
+    this.usageRequestId += 1;
+    this.catalogRequestId += 1;
+    this.catalogStatus = 'idle';
+    this.catalogMessage = undefined;
+    if (!this.panel) {
+      this.latestState = undefined;
+      return;
+    }
+    const previous = this.latestState;
+    if (previous) {
+      void this.postState({
+        ...previous,
+        patConfigured: false,
+        loadedFromQoder: false,
+        catalogStatus: 'loading',
+        catalogMessage: undefined,
+        models: [],
+        usageStatus: 'loading',
+        usageMessage: '正在读取 Qoder 用量…',
+        usageUpdatedAt: undefined,
+        usage: undefined,
+      }).catch(() => undefined);
+    }
+    void this.sendState(false)
+      .then(() => this.sendStateWithUsage({ refreshCatalog: true, forceUsage: false }))
+      .catch(() => undefined);
+  }
+
   private async handleMessage(message: ControlCenterMessage): Promise<void> {
     switch (message.type) {
       case 'ready':
@@ -615,17 +644,12 @@ export class QoderControlCenter implements vscode.Disposable {
     .status { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); display: inline-block; }
     .dot.good { background: var(--good); }
-    .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
-    .card, .section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
-    .card { padding: 10px 12px; min-height: 66px; }
-    .metric { margin-top: 4px; font-size: 16px; font-weight: 650; }
+    .section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
     .section { padding: 12px 14px; margin-bottom: 12px; }
     .section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
-    .settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 18px; }
-    .setting { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); }
-    .setting:last-child { border-bottom: 0; }
-    .setting label { font-weight: 600; }
-    .setting small { display: block; color: var(--muted); font-weight: 400; margin-top: 1px; }
+    .account { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .account-title { display: inline-flex; align-items: center; gap: 14px; }
+    .model-count { color: var(--muted); font-size: 11px; font-weight: 400; margin-left: 6px; }
     .models { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; align-items: start; }
     .model { align-self: start; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); transition: border-color .16s ease; }
     .model:hover { border-color: var(--accent); }
@@ -669,9 +693,9 @@ export class QoderControlCenter implements vscode.Disposable {
     .repo-link { padding: 0; border: 0; background: transparent; color: var(--vscode-textLink-foreground, #3794ff); font-size: 11px; }
     .repo-link:hover { color: var(--text); border: 0; }
     .usage-empty { color: var(--muted); }
-    @media (max-width: 900px) { body { padding: 14px; } .grid, .settings { grid-template-columns: 1fr 1fr; } .usage-topline { align-items: flex-start; flex-direction: column; gap: 5px; } .usage-stats, .usage-meta { justify-content: flex-start; } }
+    @media (max-width: 900px) { body { padding: 14px; } .usage-topline { align-items: flex-start; flex-direction: column; gap: 5px; } .usage-stats, .usage-meta { justify-content: flex-start; } }
     @media (max-width: 760px) { .models { grid-template-columns: 1fr; } }
-    @media (max-width: 620px) { header, .section-head { align-items: stretch; flex-direction: column; } .grid, .models, .settings { grid-template-columns: 1fr; } .actions { justify-content: flex-start; } }
+    @media (max-width: 620px) { header { align-items: stretch; flex-direction: column; } .section-head { flex-wrap: wrap; } .models { grid-template-columns: 1fr; } .actions { justify-content: flex-start; } }
   </style>
 </head>
 <body>
@@ -682,8 +706,7 @@ export class QoderControlCenter implements vscode.Disposable {
         <button class="repo-link" data-action="openRepository">GitHub 仓库 ↗</button>
       </div>
       <div class="actions">
-        <button class="primary" data-action="refreshModels">刷新模型目录</button>
-        <button data-action="openSettings">VS Code 设置</button>
+        <button data-action="openSettings">高级设置</button>
       </div>
     </header>
     <div id="feedback" role="status" aria-live="polite" hidden></div>
@@ -805,34 +828,19 @@ export class QoderControlCenter implements vscode.Disposable {
       });
       const totalModels = (state.models || []).length;
       const verified = state.patConfigured && state.loadedFromQoder && state.catalogStatus !== 'error';
-      const connectionLabel = !state.patConfigured ? '未配置'
-        : state.catalogStatus === 'loading' ? '验证中…'
+      const connectionLabel = state.catalogStatus === 'loading' ? '验证中…'
+        : !state.patConfigured ? '未配置'
           : verified ? '已验证'
             : state.catalogStatus === 'error' ? '连接未验证' : 'PAT 已配置';
       const active = document.activeElement;
       const focusedSearch = active?.dataset?.search === 'models';
       const selection = focusedSearch ? [active.selectionStart, active.selectionEnd] : undefined;
       document.getElementById('app').innerHTML =
-        '<div class="grid">' +
-          '<div class="card"><div class="muted">连接</div><div class="metric"><span class="dot ' + (verified ? 'good' : '') + '"></span> ' + connectionLabel + '</div></div>' +
-          '<div class="card"><div class="muted">模型</div><div class="metric">' + totalModels + ' 个</div></div>' +
-          '<div class="card"><div class="muted">原生工具</div><div class="metric">' + (config.nativeToolLoop ? '已启用' : '已关闭') + '</div></div>' +
-          '<div class="card"><div class="muted">版本</div><div class="metric">' + escapeHtml(state.extensionVersion) + '</div></div>' +
-        '</div>' +
-        (!state.patConfigured ? '<div class="notice warn">未配置 Qoder PAT</div>' : '') +
-        '<section class="section"><div class="section-head"><div><h2>运行设置</h2><div class="subtitle">宿主工具审批由 VS Code Chat 控制。</div></div><div class="status"><span class="dot ' + (state.loadedFromQoder ? 'good' : '') + '"></span>' + escapeHtml(state.extensionVersion) + '</div></div>' +
-          '<div class="settings">' +
-            '<div class="setting"><label>最大轮数</label><input type="number" min="1" max="100" data-setting="maxTurns" value="' + config.maxTurns + '" /></div>' +
-            '<div class="setting"><label>工具超时(ms)</label><input type="number" min="5000" max="1800000" step="1000" data-setting="nativeToolResultTimeoutMs" value="' + config.nativeToolResultTimeoutMs + '" /></div>' +
-            '<div class="setting"><label>模型无响应(ms)</label><input type="number" min="30000" max="1800000" step="1000" data-setting="sdkIdleTimeoutMs" value="' + config.sdkIdleTimeoutMs + '" /></div>' +
-            '<div class="setting"><label>活动摘要</label><input type="checkbox" data-setting="showActivity" ' + (config.showActivity ? 'checked' : '') + ' /></div>' +
-            '<div class="setting"><label>原生工具循环</label><input type="checkbox" data-setting="nativeToolLoop" ' + (config.nativeToolLoop ? 'checked' : '') + ' /></div>' +
-            '<div class="setting"><label>调试日志</label><input type="checkbox" data-setting="debugLogging" ' + (config.debugLogging ? 'checked' : '') + ' /></div>' +
-          '</div>' +
-          '<div class="actions" style="margin-top:10px;justify-content:flex-start"><button data-action="setPat">配置 PAT</button><button class="danger" data-action="clearPat">清除 PAT</button></div>' +
-        '</section>' +
+        '<section class="section account"><div class="account-title"><h2>账号</h2><span class="status"><span class="dot ' + (verified ? 'good' : '') + '"></span>' + connectionLabel + '</span></div>' +
+          '<div class="actions"><button data-action="setPat">' + (state.patConfigured ? '更换 PAT' : '配置 PAT') + '</button>' + (state.patConfigured ? '<button class="danger" data-action="clearPat">清除 PAT</button>' : '') + '</div></section>' +
+        (config.nativeToolLoop === false ? '<div class="notice warn">工具调用已关闭，可在高级设置中启用。</div>' : '') +
         '<section class="section"><div class="section-head"><h2>用量</h2><div class="usage-actions">' + usageStateLabel + '<button class="usage-refresh" data-action="refreshUsage"' + (usageLoading ? ' disabled' : '') + '>' + usageButtonLabel + '</button></div></div>' + usageMarkup(state) + '</section>' +
-        '<section class="section"><div class="section-head"><div><h2>模型目录</h2><div class="subtitle">上下文窗口和推理强度在每张模型卡内单独设置。</div></div><div class="actions"><button data-action="refreshModels">刷新</button><input type="search" placeholder="搜索名称或 ID" value="' + escapeHtml(query) + '" data-search="models" /></div></div>' +
+        '<section class="section"><div class="section-head"><h2>模型目录<span class="model-count">' + totalModels + ' 个</span></h2><div class="actions"><button data-action="refreshModels">刷新</button><input type="search" placeholder="搜索名称或 ID" value="' + escapeHtml(query) + '" data-search="models" /></div></div>' +
           (state.catalogStatus === 'loading' ? '<div class="catalog-state" role="status"><span class="spinner"></span> 正在读取模型目录…</div>' : state.catalogMessage ? '<div role="status" class="catalog-state' + (state.catalogStatus === 'error' ? ' warn' : '') + '">' + escapeHtml(state.catalogMessage) + '</div>' : '') +
           (models.length ? '<div class="models">' + models.map(renderModel).join('') + '</div>' : '<div class="empty">没有匹配的模型。</div>') +
         '</section>';

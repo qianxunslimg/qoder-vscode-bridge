@@ -3,6 +3,7 @@ import { QoderModelProvider } from './provider.js';
 import { registerQoderReadFileTool } from './nativeReadFileTool.js';
 import { TokenStore } from './tokenStore.js';
 import { QoderControlCenter } from './controlCenter.js';
+import { QoderUsageStatusBar } from './usageStatusBar.js';
 
 function workspaceCwd(): string | undefined {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -10,16 +11,17 @@ function workspaceCwd(): string | undefined {
 
 export function activate(context: vscode.ExtensionContext): void {
   const tokenStore = new TokenStore(context.secrets);
-  const provider = new QoderModelProvider(tokenStore);
+  const diagnosticOutput = vscode.window.createOutputChannel('Qoder Bridge', { log: true });
+  const provider = new QoderModelProvider(tokenStore, (line) => {
+    try { diagnosticOutput.info(line); } catch { /* Logging must not interrupt a request. */ }
+  });
   const controlCenter = new QoderControlCenter(context, provider, tokenStore);
   const statusBar = vscode.window.createStatusBarItem(
     vscode.StatusBarAlignment.Right,
     100,
   );
-  statusBar.text = '$(settings-gear) Qoder';
-  statusBar.tooltip = 'Open Qoder Control Center';
-  statusBar.command = 'qoderBridge.openControlCenter';
-  statusBar.show();
+  const usageStatus = new QoderUsageStatusBar(statusBar, provider, tokenStore, workspaceCwd);
+  usageStatus.start();
 
   registerQoderReadFileTool(context);
 
@@ -27,8 +29,16 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.lm.registerLanguageModelChatProvider('qoder', provider),
   );
   context.subscriptions.push(provider);
+  context.subscriptions.push(diagnosticOutput);
   context.subscriptions.push(controlCenter);
   context.subscriptions.push(statusBar);
+  context.subscriptions.push(usageStatus);
+  const resetAccountViews = () => {
+    void usageStatus.reset();
+    controlCenter.accountChanged();
+  };
+  context.subscriptions.push(tokenStore.onDidChange(resetAccountViews));
+  context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(resetAccountViews));
 
   context.subscriptions.push(
     vscode.commands.registerCommand('qoderBridge.openControlCenter', () => {

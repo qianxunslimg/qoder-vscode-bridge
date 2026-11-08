@@ -42,6 +42,29 @@ test('concurrent catalog and usage share one metadata session', async () => {
   assert.equal(closes, 1);
 });
 
+test('usage refresh notifies listeners once and keeps account caches isolated', async () => {
+  const provider = new QoderModelProvider({ async get() { return 'account-a'; } });
+  let notifications = 0, requests = 0;
+  provider.usageEmitter.fire = () => { notifications++; };
+  provider.metadataSession.getUsageInfo = async () => {
+    requests++;
+    return { userType: 'enterprise', orgResourcePackage: { cap: 10_000, remaining: 8_498 } };
+  };
+  try {
+    const usage = await provider.fetchUsage('account-a', '/workspace');
+    assert.equal(notifications, 1);
+    assert.equal(provider.getCachedUsage('account-a', '/workspace').usage, usage);
+    assert.equal(provider.getCachedUsage('account-b', '/workspace'), undefined);
+    assert.equal(provider.getCachedUsage('account-a', '/other-workspace'), undefined);
+    assert.equal(await provider.fetchUsage('account-a', '/workspace'), usage);
+    assert.equal(requests, 1);
+    assert.equal(notifications, 1, 'reading the cache must not trigger an event loop');
+    await provider.fetchUsage('account-a', '/workspace', { force: true });
+    assert.equal(requests, 2);
+    assert.equal(notifications, 2);
+  } finally { provider.dispose(); }
+});
+
 test('closing during initialization cannot resurrect the old account session', async () => {
   const init = deferred();
   let opens = 0, closes = 0, oldCalls = 0;

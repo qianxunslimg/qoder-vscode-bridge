@@ -1,9 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 64 64">
-  <path d="M12 6h40a8 8 0 0 1 8 8v30a8 8 0 0 1-8 8H27L12 62V52a8 8 0 0 1-8-8V14a8 8 0 0 1 8-8Z" fill="none" stroke="#0076bd" stroke-width="4" stroke-linejoin="round"/>
-  <g transform="translate(4 -1)" fill="none" stroke="#273444" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
-    <path d="m29 22-7-4c-3.2-1.8-7.8 1.2-9.6 5C11.5 24.8 11 26.8 11 29v4.5c0 2.4 1.1 4.1 3 5.1l7.8 4.2"/>
-    <path d="M22 42.8c2.5 1.4 5.3.6 7.5-1l2.8 1.3c1 .5 2.2-.2 2.2-1.3V29.5c0-3.4-1.3-5.7-3.5-6.8-3.2-1.7-7.5 1-9.8 4.8-1.5 2.5-2.2 5-2.2 8v3.3c0 2 .9 3.2 3 4Z"/>
-    <path d="M26.5 22v5c0 6-3.1 11.2-7.5 13.1"/>
+  <defs>
+    <mask id="badge-gap" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#fff"/>
+      <path d="M44 38h9a5 5 0 0 1 5 5v6a5 5 0 0 1-5 5h-4l-5 4v-4a5 5 0 0 1-5-5v-6a5 5 0 0 1 5-5Z" fill="#000" stroke="#000" stroke-width="4" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <g mask="url(#badge-gap)">
+    <g transform="translate(-6 -14) scale(1.55)" fill="none" stroke="#263442" stroke-width="2.95" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m29 22-7-4c-3.2-1.8-7.8 1.2-9.6 5C11.5 24.8 11 26.8 11 29v4.5c0 2.4 1.1 4.1 3 5.1l7.8 4.2"/>
+      <path d="M22 42.8c2.5 1.4 5.3.6 7.5-1l2.8 1.3c1 .5 2.2-.2 2.2-1.3V29.5c0-3.4-1.3-5.7-3.5-6.8-3.2-1.7-7.5 1-9.8 4.8-1.5 2.5-2.2 5-2.2 8v3.3c0 2 .9 3.2 3 4Z"/>
+      <path d="M26.5 22v5c0 6-3.1 11.2-7.5 13.1"/>
+    </g>
   </g>
-  <path d="m45 23 7 7-7 7" fill="none" stroke="#0076bd" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M44 38h9a5 5 0 0 1 5 5v6a5 5 0 0 1-5 5h-4l-5 4v-4a5 5 0 0 1-5-5v-6a5 5 0 0 1 5-5Z" fill="#1e9de0"/>
+  <path d="m43.4 44.2 1.5-1.1 3.1 2.1 4.6-3.9 1.5.7v9l-1.5.7-4.6-3.9-3.1 2.1-1.5-1.1 2.8-2.3Zm5.8 2.3 2.9 2.4v-4.8Z" fill="#fff" fill-rule="evenodd" stroke="#fff" stroke-width=".3" stroke-linejoin="round"/>
 </svg>

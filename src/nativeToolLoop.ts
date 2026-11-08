@@ -20,6 +20,7 @@ import {
 } from './diagnostics.js';
 import {
   DEFAULT_SDK_IDLE_TIMEOUT_MS,
+  SdkProgressDeadline,
   waitForSdkMessage,
 } from './sdkIdleTimeout.js';
 
@@ -82,7 +83,12 @@ interface NativeSessionOptions {
   readonly nativeToolResultTimeoutMs?: number;
   readonly sdkIdleTimeoutMs?: number;
   readonly onClosed?: (session: NativeQoderSession) => void;
+  readonly onToolTimeout?: (toolName: string, timeoutMs: number) => void;
   readonly diagnostics?: BridgeDiagnostics;
+  readonly recoveredToolCall?: {
+    readonly invocation: NativeToolInvocation;
+    readonly result: NativeToolResult;
+  };
   readonly prompt: QoderPromptInput;
   readonly nativeTools: readonly NativeToolDescriptor[];
 }
@@ -95,7 +101,7 @@ const NATIVE_PROMPT_INSTRUCTIONS = [
   'When [Active editor file] or [Active editor selection] is present, treat it as the current user reference and do not describe older image attachments as the current reference.',
   'For a task that needs tools, briefly state one concrete plan sentence before the first call. Do not repeat generic progress narration between calls because VS Code renders tool activity.',
   'If the host returns a tool error, correct the arguments and retry the same proxy when appropriate.',
-  'After the tool result is available, return the concise final answer to the user.',
+  'Continue using tools as needed until the user request is complete; then return a concise final answer.',
 ].join('\n');
 
 export function buildNativePrompt(prompt: QoderPromptInput): QoderPromptInput {
@@ -546,6 +552,24 @@ export function latestNativeToolResult(
   return undefined;
 }
 
+export function recoveredNativeToolCall(
+  messages: readonly vscode.LanguageModelChatRequestMessage[],
+  result: NativeToolResult | undefined,
+): NativeSessionOptions['recoveredToolCall'] {
+  if (!result) return undefined;
+  for (let index = messages.length - 2; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.role !== vscode.LanguageModelChatMessageRole.Assistant) continue;
+    for (const part of message.content) {
+      if (part instanceof vscode.LanguageModelToolCallPart && part.callId === result.callId) {
+        const input = objectValue(part.input);
+        return input ? { invocation: { callId: part.callId, name: part.name, input }, result } : undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
 interface TerminalCompletionNotification {
   readonly terminalId: string;
   readonly output: string;
@@ -637,7 +661,9 @@ export class NativeQoderSession {
   private readonly abortController = new AbortController();
   private readonly pumpPromise: Promise<void>;
   private readonly onClosed?: (session: NativeQoderSession) => void;
+  private readonly onToolTimeout?: (toolName: string, timeoutMs: number) => void;
   private readonly diagnostics?: BridgeDiagnostics;
+  private recoveredToolCall?: NativeSessionOptions['recoveredToolCall'];
   private closed = false;
   private readonly nativeToolResultTimeoutMs: number;
   private readonly sdkIdleTimeoutMs: number;
@@ -662,7 +688,9 @@ export class NativeQoderSession {
         ? configuredIdleTimeout
         : DEFAULT_SDK_IDLE_TIMEOUT_MS;
     this.onClosed = options.onClosed;
+    this.onToolTimeout = options.onToolTimeout;
     this.diagnostics = options.diagnostics;
+    this.recoveredToolCall = options.recoveredToolCall;
     const proxyTools = options.nativeTools.map((descriptor, index) => ({
       ...descriptor,
       proxyName: proxyNameFor(descriptor.name, index),
@@ -845,16 +873,20 @@ export class NativeQoderSession {
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
   ): Promise<NativeSessionBoundary> {
     let streamedText = false;
+    const deadline = new SdkProgressDeadline(this.sdkIdleTimeoutMs ?? DEFAULT_SDK_IDLE_TIMEOUT_MS);
     while (true) {
       const queued = this.queuedToolCalls.shift();
       if (queued) {
-        return this.dispatchToolCall(queued);
+        const boundary = await this.dispatchToolCall(queued);
+        if (boundary) return boundary;
+        continue;
       }
 
-      const message = await this.waitForSdkMessage();
+      const message = await this.waitForSdkMessage(deadline.remainingMs());
       if (!message) {
         throw new Error('Qoder native tool session ended before returning a result.');
       }
+      deadline.observe(message);
 
       const delta = textDelta(message);
       if (delta) {
@@ -887,7 +919,7 @@ export class NativeQoderSession {
 
   private async dispatchToolCall(
     qoderInvocation: NativeToolInvocation,
-  ): Promise<NativeSessionBoundary> {
+  ): Promise<NativeSessionBoundary | undefined> {
     const proxy = this.proxyTools.get(qoderInvocation.name);
     if (!proxy) {
       throw new Error(
@@ -912,6 +944,21 @@ export class NativeQoderSession {
     );
     if (!proxyRequest) {
       throw new Error(`Qoder requested ${proxy.proxyName} without a proxy request.`);
+    }
+    const recovered = this.recoveredToolCall;
+    this.recoveredToolCall = undefined;
+    if (recovered && recovered.invocation.name === proxy.name &&
+        sameToolInput(parsedProxyInput(proxy, recovered.invocation.input), proxyRequest.input)) {
+      const result = recovered.result;
+      proxyRequest.result.resolve({
+        content: [
+          { type: 'text', text: '[This is the previous host result, reused after recovery. The tool was not re-executed.]' },
+          ...(result.content?.length ? result.content : [{ type: 'text' as const, text: result.text || '(empty tool result)' }]),
+        ],
+        isError: result.isError,
+      });
+      this.log('recovery_result_reused', { tool: proxy.name, status: 'reused', isError: result.isError });
+      return undefined;
     }
     const invocation = {
       name: proxy.name,
@@ -979,6 +1026,7 @@ export class NativeQoderSession {
         timeoutMs: this.nativeToolResultTimeoutMs,
         ...errorMetadata(error),
       });
+      try { this.onToolTimeout?.(toolName, this.nativeToolResultTimeoutMs); } catch { /* Keep cancellation reliable. */ }
       pending.result.reject(error);
       void this.cancel(error.message).catch(() => undefined);
     }, this.nativeToolResultTimeoutMs);
@@ -1055,10 +1103,10 @@ export class NativeQoderSession {
     }
   }
 
-  private async waitForSdkMessage(): Promise<SDKMessage | undefined> {
+  private async waitForSdkMessage(remainingMs: number): Promise<SDKMessage | undefined> {
     return waitForSdkMessage(
       () => this.messages.next(),
-      this.sdkIdleTimeoutMs,
+      remainingMs,
       (error) => {
         this.log('sdk_idle_timeout', {
           status: 'timeout',
@@ -1068,6 +1116,7 @@ export class NativeQoderSession {
         void this.cancel(error.message).catch(() => undefined);
       },
       this.abortController?.signal,
+      this.sdkIdleTimeoutMs ?? DEFAULT_SDK_IDLE_TIMEOUT_MS,
     );
   }
 

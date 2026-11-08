@@ -71,6 +71,28 @@ test('preserves the beginning and end of an oversized current request', () => {
   assert.ok(compacted.reduce((sum, entry) => sum + entry.label.length + entry.text.length + 4, 0) <= 48_000);
 });
 
+test('preserves the current request when assistant activity follows a large input', () => {
+  const compacted = compactPromptEntries([
+    { label: 'user', text: `IMPORTANT_INSTRUCTION${'x'.repeat(5_000)}ATTACHMENT_END` },
+    { label: 'assistant', text: 'RECENT_ASSISTANT_ACTIVITY' },
+  ], 1_000);
+  const text = compacted.map((entry) => entry.text).join('\n');
+  assert.match(text, /IMPORTANT_INSTRUCTION/);
+  assert.match(text, /ATTACHMENT_END/);
+  assert.match(text, /RECENT_ASSISTANT_ACTIVITY/);
+  assert.ok(compacted.reduce((sum, entry) => sum + entry.label.length + entry.text.length + 4, 0) <= 1_000);
+});
+
+test('does not truncate the current request if it and newer activity both fit', () => {
+  const request = 'R'.repeat(850);
+  const compacted = compactPromptEntries([
+    { label: 'user', text: request },
+    { label: 'assistant', text: 'Recent progress.' },
+  ], 1_000);
+  assert.equal(compacted.find((entry) => entry.label === 'user')?.text, request);
+  assert.equal(compacted.find((entry) => entry.label === 'assistant')?.text, 'Recent progress.');
+});
+
 test('never exceeds a tiny prompt budget when truncating the latest entry', () => {
   for (const budget of [1, 4, 7, 8, 20, 40]) {
     const compacted = compactPromptEntries([

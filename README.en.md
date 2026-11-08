@@ -17,7 +17,7 @@ Connect enterprise Qoder to VS Code's native Chat. Install the extension, choose
 
 ## Installation
 
-Requires VS Code `1.106.0` or later and Node.js/npm.
+Requires VS Code `1.106.0` or later. Packaging from source requires Node.js 22 or later and npm.
 
 1. Download a `.vsix` from [Releases](https://github.com/qianxunslimg/qoder-vscode-bridge/releases).
 2. Run `Extensions: Install from VSIX...` in VS Code.
@@ -35,7 +35,7 @@ npm run package
 1. Run `Qoder: Set Personal Access Token`. The token is stored in VS Code SecretStorage.
 2. Open Chat and choose a model under `Qoder`.
 3. Run `Qoder: Refresh Model Catalog` when the model list is stale.
-4. Run `Qoder: Open Control Center` to inspect model capabilities and runtime settings.
+4. Run `Qoder: Open Control Center` to inspect usage and model capabilities.
 
 There is no need to type `@qoder`. Run `Qoder: Clear Personal Access Token` to remove the token.
 
@@ -46,10 +46,11 @@ There is no need to type `@qoder`. Run `Qoder: Clear Personal Access Token` to r
 - File, selection, pasted-text, and image references.
 - VS Code host tools such as Bash, Read, and Edit, with results returned to the same session.
 - Account usage, plan, and expiry information when returned by the service.
+- Used / total credits in the status bar; click to open the control center.
 
 ## Control Center
 
-Runtime settings (turn limit, tool timeout, activity summaries, and so on) are user-level settings. Context and reasoning controls on model cards are stored by model ID, so switching projects or conversations does not reset them.
+Runtime settings are available in VS Code's Qoder Bridge settings. Context and reasoning controls on model cards are stored by model ID, so switching projects or conversations does not reset them.
 
 VS Code Chat controls approval for host tools; the extension has no second permission setting. When Chat supplies no host tools, the request is text-only and cannot invoke SDK built-in tools.
 
@@ -60,13 +61,13 @@ Search for `Qoder Bridge` in VS Code Settings or edit user settings directly.
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `qoderBridge.modelOverrides` | `{}` | Per-model context and reasoning overrides. |
-| `qoderBridge.maxTurns` | `30` | Maximum Agent-loop turns for one request. |
+| `qoderBridge.maxTurns` | `100` | Maximum Agent-loop turns for one request. |
 | `qoderBridge.includePartialMessages` | `true` | Stream text deltas when available. |
 | `qoderBridge.showActivity` | `true` | Show tool, task, retry, and completion summaries. |
 | `qoderBridge.nativeToolLoop` | `true` | Use VS Code's native tool loop. |
 | `qoderBridge.nativeToolResultTimeoutMs` | `300000` | Maximum wait for a host-tool result, in milliseconds. Range `5000`-`1800000`. |
-| `qoderBridge.sdkIdleTimeoutMs` | `300000` | Maximum wait without a model message, in milliseconds; does not limit running host tools. |
-| `qoderBridge.debugLogging` | `true` | Log loop metadata without prompts, file contents, or tokens. |
+| `qoderBridge.sdkIdleTimeoutMs` | `300000` | Maximum wait without meaningful model progress, in milliseconds; does not limit running host tools. |
+| `qoderBridge.debugLogging` | `true` | Log loop metadata to Output → Qoder Bridge without prompts, file contents, or tokens. |
 | `qoderBridge.maxNativeTools` | `91` | Maximum host tools exposed to one request. |
 | `qoderBridge.maxInlineReferenceChars` | `24000` | Maximum selected or pasted characters copied into the prompt. |
 

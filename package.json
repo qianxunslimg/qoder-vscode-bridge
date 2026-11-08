@@ -2,7 +2,7 @@
   "name": "qoder-vscode-bridge",
   "displayName": "Qoder Team Bridge for VS Code Chat",
   "description": "An independent VS Code companion for Qoder Team and business accounts, bringing Qoder models to VS Code Chat where the official Qoder plugin is unavailable.",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "publisher": "qianxunslimg",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -121,7 +121,7 @@
           "type": "number",
           "minimum": 1,
           "maximum": 100,
-          "default": 30,
+          "default": 100,
           "description": "Maximum Qoder tool-loop turns for one Chat request."
         },
         "qoderBridge.includePartialMessages": {
@@ -144,14 +144,14 @@
           "minimum": 5000,
           "maximum": 1800000,
           "default": 300000,
-          "description": "Maximum time to wait for VS Code to return a native tool result before cancelling the Qoder session. Increase this for long-running builds or tests."
+          "description": "Maximum wait for a VS Code tool result, in milliseconds (300000 = 5 minutes; 1800000 = 30 minutes). Increase this for long-running builds or tests."
         },
         "qoderBridge.sdkIdleTimeoutMs": {
           "type": "number",
           "minimum": 30000,
           "maximum": 1800000,
           "default": 300000,
-          "description": "Maximum time without a Qoder SDK message while waiting for the model. Does not limit a running VS Code host tool."
+          "description": "Maximum wait without meaningful model progress, in milliseconds (300000 = 5 minutes; 1800000 = 30 minutes). Does not limit a running VS Code host tool."
         },
         "qoderBridge.debugLogging": {
           "type": "boolean",
@@ -186,16 +186,21 @@
     "native:smoke": "node --require ./scripts/vscode-mock-require.cjs ./scripts/native-tool-loop-smoke.mjs",
     "provider:native:smoke": "node --require ./scripts/vscode-mock-require.cjs ./scripts/provider-native-loop-smoke.mjs",
     "vscode:prepublish": "npm run compile",
-    "package": "vsce package --no-yarn --dependencies"
+    "package": "node ./scripts/package-vsix.mjs"
   },
   "dependencies": {
-    "@qoder-ai/qoder-agent-sdk": "^1.0.19",
+    "@qoder-ai/qoder-agent-sdk": "1.0.59",
     "zod": "^4.1.12"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
     "@types/vscode": "1.106.0",
-    "@vscode/vsce": "^3.6.0",
+    "@vscode/vsce": "4.1.0",
     "typescript": "^5.9.2"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.1"
+    }
   }
 }

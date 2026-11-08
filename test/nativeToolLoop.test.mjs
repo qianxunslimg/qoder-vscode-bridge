@@ -18,7 +18,7 @@ const {
   QoderModelProvider,
   TEXT_ONLY_FALLBACK_TOOL_POLICY,
 } = await import('../out/provider.js');
-const { waitForSdkMessage } = await import('../out/sdkIdleTimeout.js');
+const { SdkProgressDeadline, waitForSdkMessage } = await import('../out/sdkIdleTimeout.js');
 
 function cancellationToken() {
   return {
@@ -28,6 +28,27 @@ function cancellationToken() {
     },
   };
 }
+
+test('progress deadline ignores repeated statuses but tracks real reasoning and distinct retries', () => {
+  let now = 0;
+  const deadline = new SdkProgressDeadline(100, () => now);
+  now = 40;
+  deadline.observe({ type: 'system', subtype: 'status', status: 'compacting' });
+  assert.equal(deadline.remainingMs(), 60);
+  deadline.observe({ type: 'stream_event', event: { delta: { type: 'thinking_delta', thinking: 'a' } } });
+  assert.equal(deadline.remainingMs(), 100);
+  now = 80;
+  deadline.observe({ type: 'system', subtype: 'api_retry', attempt: 1 });
+  assert.equal(deadline.remainingMs(), 100);
+  now = 120;
+  deadline.observe({ type: 'system', subtype: 'api_retry', attempt: 1 });
+  assert.equal(deadline.remainingMs(), 60);
+  deadline.observe({ type: 'assistant', uuid: 'one', message: { content: [{ type: 'text', text: 'ok' }] } });
+  assert.equal(deadline.remainingMs(), 100);
+  now = 160;
+  deadline.observe({ type: 'assistant', uuid: 'one', message: { content: [{ type: 'text', text: 'ok' }] } });
+  assert.equal(deadline.remainingMs(), 60);
+});
 
 test('SDK fallback disables built-in tools and denies attempted tool use', async () => {
   assert.deepEqual(TEXT_ONLY_FALLBACK_TOOL_POLICY.tools, []);
@@ -49,7 +70,7 @@ test('SDK timeout keeps its error when cleanup aborts the same signal', async ()
       () => controller.abort(),
       controller.signal,
     ),
-    /Qoder SDK did not produce a message within 1 second/,
+    /Qoder SDK did not produce meaningful progress within 1 second/,
   );
   assert.equal(controller.signal.aborted, true);
 });
@@ -428,6 +449,48 @@ test('cancels a native session when VS Code never returns the host result', asyn
   assert.equal(session.pendingCalls.size, 0);
 });
 
+test('notifies the host when a native tool result times out', async () => {
+  const session = Object.create(NativeQoderSession.prototype);
+  const notifications = [];
+  session.nativeToolResultTimeoutMs = 20;
+  session.closed = false;
+  session.pendingCalls = new Map();
+  session.onToolTimeout = (name, timeout) => notifications.push({ name, timeout });
+  session.cancel = async () => { session.closed = true; };
+  const result = { reject() {} };
+  session.pendingCalls.set('qoder-native-slow', {
+    result, timeout: session.startPendingCallWatchdog('qoder-native-slow', 'run_in_terminal'),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(notifications, [{ name: 'run_in_terminal', timeout: 20 }]);
+  assert.equal(session.closed, true);
+});
+
+test('times out when SDK status messages repeat without actual progress', async () => {
+  const session = Object.create(NativeQoderSession.prototype);
+  session.queuedToolCalls = [];
+  session.seenToolCalls = new Set();
+  session.sdkIdleTimeoutMs = 40;
+  session.abortController = new AbortController();
+  let count = 0;
+  session.messages = { next: () => new Promise((resolve) => setTimeout(() => {
+    count += 1;
+    resolve({ type: 'system', subtype: 'status', status: 'compacting' });
+  }, 10)) };
+  session.cancel = async () => { session.abortController.abort(); };
+  let stop;
+  try {
+    await assert.rejects(Promise.race([
+      session.consumeUntilBoundary({ report() {} }),
+      new Promise((_, reject) => { stop = setTimeout(() => reject(new Error('watchdog did not fire')), 220); }),
+    ]), /Qoder SDK did not produce .* within 1 second/);
+    assert.ok(count >= 2);
+  } finally {
+    clearTimeout(stop);
+    session.abortController.abort();
+  }
+});
+
 test('clears the native result watchdog after a successful host result', async () => {
   const proxyName = 'qoder_native_0_read_file';
   const proxyResult = (() => {
@@ -582,7 +645,7 @@ test('cancels when the SDK stops producing messages after a host result', async 
           }, 150);
         }),
       ]),
-      /Qoder SDK did not produce a message within 1 second/,
+      /Qoder SDK did not produce meaningful progress within 1 second/,
     );
   } finally {
     clearTimeout(safetyTimeout);

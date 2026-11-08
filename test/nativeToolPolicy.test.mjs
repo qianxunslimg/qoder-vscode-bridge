@@ -27,7 +27,33 @@ test('caps optional host tools while retaining core coding tools', () => {
   assert.equal(new Set(names).size, selected.length);
   assert.ok(names.includes('run_in_terminal'));
   assert.ok(names.includes('read_file'));
-  assert.ok(selected.every((tool) => tool.description.length <= 240));
+  assert.ok(selected.every((tool) => tool.description.length <= 4096));
+});
+
+test('keeps terminal output tools and their full operational guidance within the tool limit', () => {
+  const description = `Get terminal output. ${'Only use for background commands. '.repeat(9)}Do NOT poll; end your turn and wait.`;
+  const optional = Array.from({ length: 91 }, (_, index) => ({ name: `optional_${index}`, description: 'optional' }));
+  const selected = selectNativeTools([
+    { name: 'run_in_terminal', description: 'Run commands.' }, ...optional,
+    { name: 'get_terminal_output', description },
+  ], 91);
+  const terminal = selected.find((tool) => tool.name === 'get_terminal_output');
+  assert.ok(terminal);
+  assert.match(terminal.description, /Do NOT poll; end your turn and wait/);
+  assert.ok(selected.some((tool) => tool.name === 'run_in_terminal'));
+});
+
+test('keeps both terminal tools even when the configured limit is very small', () => {
+  const core = ['read_file', 'grep_search', 'file_search', 'list_dir', 'get_errors',
+    'manage_todo_list', 'create_file', 'replace_string_in_file'];
+  const selected = selectNativeTools([
+    ...core.map((name) => ({ name, description: name })),
+    { name: 'run_in_terminal', description: 'Run.' },
+    { name: 'get_terminal_output', description: 'Get result.' },
+  ], 8);
+  assert.equal(selected.length, 8);
+  assert.ok(selected.some((tool) => tool.name === 'run_in_terminal'));
+  assert.ok(selected.some((tool) => tool.name === 'get_terminal_output'));
 });
 
 test('keeps all 91 host tools when using the default limit', () => {

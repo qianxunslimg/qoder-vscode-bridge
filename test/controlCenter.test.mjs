@@ -76,6 +76,58 @@ test('configured PAT alone is not displayed as a verified connection', () => {
   assert.match(view.elements.app.innerHTML, /未验证|连接失败|PAT 已配置/);
 });
 
+test('the main page keeps account and usage controls without exposing runtime switches', () => {
+  const center = new QoderControlCenter({}, {}, {});
+  const view = webview(center);
+  view.dispatch('window:message', { data: { type: 'state', state: {
+    patConfigured: true, loadedFromQoder: true, catalogStatus: 'loaded',
+    extensionVersion: '1.0.6', models: [{ id: 'a', name: 'A' }],
+    config: { nativeToolLoop: true }, usageStatus: 'loaded',
+    usage: { source: 'organization', plan: 'enterprise', primary: { total: 10_000, used: 1_502, remaining: 8_498, unit: 'credits', percentage: 15.02 } },
+  } } });
+  const markup = view.elements.app.innerHTML;
+  assert.match(markup, /账号/);
+  assert.match(markup, /已验证/);
+  assert.match(markup, /组织资源包/);
+  assert.match(markup, /1,502/);
+  assert.match(markup, /模型目录/);
+  assert.doesNotMatch(markup, /data-setting=|最大轮数|工具超时|模型无响应|活动摘要|调试日志/);
+  assert.doesNotMatch(markup, /1\.0\.6/);
+  assert.doesNotMatch(view.html, /data-action="openLog"|打开日志/);
+  assert.match(view.html, /高级设置/);
+});
+
+test('warns visibly when the existing native-tool setting is disabled', () => {
+  const center = new QoderControlCenter({}, {}, {});
+  const view = webview(center);
+  view.dispatch('window:message', { data: { type: 'state', state: {
+    patConfigured: true, loadedFromQoder: true, catalogStatus: 'loaded', models: [],
+    config: { nativeToolLoop: false }, usageStatus: 'not-loaded',
+  } } });
+  assert.match(view.elements.app.innerHTML, /工具调用已关闭/);
+});
+
+test('clears old account data immediately when credentials change outside the panel', async () => {
+  const states = [];
+  const stateRead = deferred();
+  const center = new QoderControlCenter({}, {}, { async get() { return undefined; } });
+  center.panel = { webview: { async postMessage(message) { if (message.type === 'state') states.push(message.state); } } };
+  center.latestState = {
+    patConfigured: true, loadedFromQoder: true, catalogStatus: 'loaded', models: [{ id: 'old' }],
+    usageStatus: 'loaded', usage: { primary: { total: 100, used: 50 } }, usageUpdatedAt: 123,
+  };
+  center.state = () => stateRead.promise;
+  center.accountChanged();
+  assert.equal(center.latestState.usage, undefined);
+  assert.equal(center.latestState.usageUpdatedAt, undefined);
+  assert.deepEqual(center.latestState.models, []);
+  assert.equal(center.latestState.patConfigured, false);
+  stateRead.resolve({ patConfigured: false, loadedFromQoder: false, models: [], usageStatus: 'not-loaded' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(states.every((state) => state.usage === undefined));
+  center.panel = undefined;
+});
+
 test('catalog refresh gives immediate feedback in the webview', () => {
   const center = new QoderControlCenter({}, {}, {});
   const view = webview(center);

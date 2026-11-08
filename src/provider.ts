@@ -9,7 +9,7 @@ import {
 } from '@qoder-ai/qoder-agent-sdk';
 import { QoderActivityTracker } from './activity.js';
 import { readConfig } from './config.js';
-import { BridgeDiagnostics, errorMetadata } from './diagnostics.js';
+import { BridgeDiagnostics, errorMetadata, type DiagnosticWriter } from './diagnostics.js';
 import {
   buildModelQueryOptions,
   catalogToDescriptors,
@@ -32,6 +32,7 @@ import {
   isNativeToolCallId,
   latestNativeToolResult,
   NativeQoderSession,
+  recoveredNativeToolCall,
   terminalNotificationToolResult,
   type NativeToolInvocation,
   type NativeToolResult,
@@ -41,7 +42,7 @@ import {
   selectNativeTools,
   type NativeToolDescriptor,
 } from './nativeToolPolicy.js';
-import { waitForSdkMessage } from './sdkIdleTimeout.js';
+import { SdkProgressDeadline, waitForSdkMessage } from './sdkIdleTimeout.js';
 import { TokenStore } from './tokenStore.js';
 import {
   createTodoSyncCall,
@@ -214,6 +215,7 @@ export class QoderModelProvider
     vscode.Disposable
 {
   private readonly changeEmitter = new vscode.EventEmitter<void>();
+  private readonly usageEmitter = new vscode.EventEmitter<void>();
   private cachedModels: QoderModelInformation[] | undefined;
   private cachedLoadedFromQoder = false;
   private cacheExpiresAt = 0;
@@ -230,8 +232,12 @@ export class QoderModelProvider
 
   public readonly onDidChangeLanguageModelChatInformation =
     this.changeEmitter.event;
+  public readonly onDidChangeUsage = this.usageEmitter.event;
 
-  public constructor(private readonly tokenStore: TokenStore) {}
+  public constructor(
+    private readonly tokenStore: TokenStore,
+    private readonly diagnosticWriter?: DiagnosticWriter,
+  ) {}
 
   public async provideLanguageModelChatInformation(
     _options: vscode.PrepareLanguageModelChatModelOptions,
@@ -295,6 +301,7 @@ export class QoderModelProvider
         const currentPat = await this.tokenStore.get();
         if (this.disposed || generation !== this.metadataGeneration || pat !== currentPat) return null;
         this.usageCache = { key, usage, fetchedAt: Date.now() };
+        this.usageEmitter.fire();
         return usage;
       })
       .finally(() => {
@@ -302,6 +309,16 @@ export class QoderModelProvider
       });
     this.usageInFlight = { key, promise };
     return promise;
+  }
+
+  public getCachedUsage(
+    pat: string,
+    cwd: string,
+  ): { readonly usage: UsageInfo | null; readonly fetchedAt: number } | undefined {
+    const cached = this.usageCache;
+    return cached?.key === `${cwd}\u0000${pat}`
+      ? { usage: cached.usage, fetchedAt: cached.fetchedAt }
+      : undefined;
   }
 
   public async provideLanguageModelChatResponse(
@@ -335,7 +352,7 @@ export class QoderModelProvider
 
     const abortController = new AbortController();
     const config = readConfig();
-    const diagnostics = new BridgeDiagnostics(config.debugLogging);
+    const diagnostics = new BridgeDiagnostics(config.debugLogging, this.diagnosticWriter);
     diagnostics.event('request_started', { status: 'started', model: model.id });
     if (token.isCancellationRequested) throw new Error('Qoder request cancelled.');
     if (todoSync) {
@@ -488,10 +505,11 @@ export class QoderModelProvider
 
       try {
         const stream = q[Symbol.asyncIterator]();
+        const deadline = new SdkProgressDeadline(config.sdkIdleTimeoutMs);
         while (true) {
           const next = await waitForSdkMessage(
             () => stream.next(),
-            config.sdkIdleTimeoutMs,
+            deadline.remainingMs(),
             () => {
               diagnostics.event('sdk_idle_timeout', {
                 status: 'error',
@@ -501,11 +519,13 @@ export class QoderModelProvider
               abortController.abort();
             },
             abortController.signal,
+            config.sdkIdleTimeoutMs,
           );
           if (next.done) {
             break;
           }
           const message = next.value;
+          deadline.observe(message);
           if (activity) {
             for (const update of activity.consume(message)) {
               progress.report(new vscode.LanguageModelTextPart(update));
@@ -569,6 +589,7 @@ export class QoderModelProvider
     this.cachedModels = undefined;
     this.usageCache = undefined;
     this.changeEmitter.dispose();
+    this.usageEmitter.dispose();
     void this.metadataSession.close();
     for (const tracked of this.nativeSessions.values()) {
       void tracked.session.cancel('Qoder native tool provider disposed.');
@@ -599,7 +620,17 @@ export class QoderModelProvider
       onClosed: (closedSession) => {
         this.removeNativeSession(closedSession);
       },
+      onToolTimeout: (toolName, timeoutMs) => {
+        const seconds = Math.ceil(timeoutMs / 1000);
+        if (vscode.window) {
+          void Promise.resolve(vscode.window.showWarningMessage(
+            `Qoder: VS Code tool "${toolName}" did not return within ${seconds}s. ` +
+            'The tool may still be running; check its status before retrying.',
+          )).catch(() => undefined);
+        }
+      },
       diagnostics,
+      recoveredToolCall: recoveredNativeToolCall(messages, latestNativeToolResult(messages)),
       prompt: messagesToPrompt(
         messages,
         promptOptionsFor(

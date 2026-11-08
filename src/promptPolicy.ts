@@ -60,6 +60,7 @@ function compactLatestMessage(text: string, available: number): string {
 export function compactPromptEntries(
   entries: readonly PromptEntry[],
   maxChars = DEFAULT_PROMPT_CHAR_BUDGET,
+  priorityUserIndex?: number,
 ): PromptEntry[] {
   const budget = Math.max(0, Math.floor(maxChars));
   if (budget === 0) {
@@ -67,7 +68,7 @@ export function compactPromptEntries(
   }
 
   const normalized = entries
-    .map((entry) => {
+    .map((entry, originalIndex) => {
       const label = entry.label.trim() || 'user';
       let text = stripCopilotHostInstructions(entry.text).trim();
       if (
@@ -79,19 +80,52 @@ export function compactPromptEntries(
           text.slice(-MAX_ASSISTANT_ENTRY_CHARS),
         ].join('\n');
       }
-      return { label, text };
+      return { label, text, originalIndex };
     })
     .filter((entry) => entry.text.length > 0);
 
-  const kept: PromptEntry[] = [];
+  type IndexedEntry = PromptEntry & { readonly originalIndex: number };
+  const kept: IndexedEntry[] = [];
   let used = 0;
   let omitted = false;
 
+  let priorityIndex = priorityUserIndex === undefined
+    ? -1
+    : normalized.findIndex((entry) => entry.originalIndex === priorityUserIndex);
+  if (priorityUserIndex === undefined) {
+    for (let index = normalized.length - 1; index >= 0; index -= 1) {
+      if (/^user(?:\s|\(|$)/.test(normalized[index].label)) {
+        priorityIndex = index;
+        break;
+      }
+    }
+  }
+  const priority = normalized[priorityIndex];
+  if (priority) {
+    const newerCost = normalized.slice(priorityIndex + 1)
+      .reduce((sum, entry) => sum + entryCost(entry), 0);
+    const priorityBudget = priorityIndex < normalized.length - 1
+      ? Math.max(Math.ceil(budget * 0.75), budget - newerCost)
+      : budget;
+    const available = Math.max(0, priorityBudget - priority.label.length - 4);
+    if (available > 0) {
+      const text = compactLatestMessage(priority.text, available);
+      kept.push({ ...priority, text });
+      used = entryCost(kept[0]);
+      omitted = text.length < priority.text.length;
+    } else {
+      omitted = true;
+    }
+  }
+
   for (let index = normalized.length - 1; index >= 0; index -= 1) {
+    if (index === priorityIndex) {
+      continue;
+    }
     const entry = normalized[index];
     const cost = entryCost(entry);
     if (used + cost <= budget) {
-      kept.unshift(entry);
+      kept.push(entry);
       used += cost;
       continue;
     }
@@ -101,35 +135,27 @@ export function compactPromptEntries(
       continue;
     }
 
-    // The latest request may put its instructions before a large attachment.
-    // Retain both ends so the instruction cannot disappear behind the limit.
+    // When there is no user text, retain both ends of the latest entry.
     const available = Math.max(0, budget - entry.label.length - 4);
     if (available === 0) {
       continue;
     }
-    kept.unshift({
-      label: entry.label,
-      text: compactLatestMessage(entry.text, available),
-    });
-    used = entryCost(kept[0]);
+    const shortened = { ...entry, text: compactLatestMessage(entry.text, available) };
+    kept.push(shortened);
+    used = entryCost(shortened);
   }
 
+  kept.sort((a, b) => a.originalIndex - b.originalIndex);
   if (!omitted) {
-    return kept;
+    return kept.map(({ label, text }) => ({ label, text }));
   }
 
   const marker: PromptEntry = {
     label: 'system',
     text: '[Earlier conversation omitted for performance.]',
   };
-  while (kept.length > 1 && used + entryCost(marker) > budget) {
-    const removed = kept.shift();
-    if (removed) {
-      used -= entryCost(removed);
-    }
-  }
   if (used + entryCost(marker) <= budget) {
-    kept.unshift(marker);
+    return [marker, ...kept.map(({ label, text }) => ({ label, text }))];
   }
-  return kept;
+  return kept.map(({ label, text }) => ({ label, text }));
 }

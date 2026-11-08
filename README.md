@@ -17,7 +17,7 @@
 
 ## 安装
 
-需要 VS Code `1.106.0` 或更高版本，以及 Node.js/npm。
+需要 VS Code `1.106.0` 或更高版本。从源码打包需要 Node.js 22 或更高版本及 npm。
 
 1. 从 [Releases](https://github.com/qianxunslimg/qoder-vscode-bridge/releases) 下载 `.vsix`。
 2. 在 VS Code 执行 `Extensions: Install from VSIX...` 并选择文件。
@@ -35,7 +35,7 @@ npm run package
 1. 执行 `Qoder: Set Personal Access Token`，令牌会保存到 VS Code SecretStorage。
 2. 打开 Chat，在模型选择器中选择 `Qoder` 下的模型。
 3. 需要更新模型列表时执行 `Qoder: Refresh Model Catalog`。
-4. 执行 `Qoder: Open Control Center` 查看模型能力和运行设置。
+4. 执行 `Qoder: Open Control Center` 查看用量和模型能力。
 
 不需要输入 `@qoder`。清除令牌可执行 `Qoder: Clear Personal Access Token`。
 
@@ -46,10 +46,11 @@ npm run package
 - 传递文件、文件内选区、粘贴文本和图片引用。
 - 使用 VS Code 提供的 Bash、Read、Edit 等宿主工具，并把结果返回同一个会话。
 - 查看账号用量、方案和服务端返回的到期信息。
+- 状态栏显示已用 / 总量，点击可打开控制中心。
 
 ## 控制中心
 
-运行设置（最大轮数、工具超时、活动摘要等）是用户级设置；模型卡片里的上下文窗口和推理强度按模型 ID 保存，切换项目或会话不会重置。
+运行参数可在 VS Code 的 Qoder Bridge 设置中调整；模型卡片里的上下文窗口和推理强度按模型 ID 保存，切换项目或会话不会重置。
 
 宿主工具的审批由 VS Code Chat 控制，扩展不提供第二套权限设置。Chat 未提供宿主工具时，请求仅能进行文本对话；不会调用 SDK 内置工具。
 
@@ -60,13 +61,13 @@ npm run package
 | 配置项 | 默认值 | 作用 |
 | --- | --- | --- |
 | `qoderBridge.modelOverrides` | `{}` | 按模型保存上下文窗口和 reasoning effort。 |
-| `qoderBridge.maxTurns` | `30` | 单次请求最多执行的 Agent 循环轮数。 |
+| `qoderBridge.maxTurns` | `100` | 单次请求最多执行的 Agent 循环轮数。 |
 | `qoderBridge.includePartialMessages` | `true` | 尽可能显示流式文本增量。 |
 | `qoderBridge.showActivity` | `true` | 显示工具、任务、重试和完成摘要。 |
 | `qoderBridge.nativeToolLoop` | `true` | 使用 VS Code 原生工具循环。 |
 | `qoderBridge.nativeToolResultTimeoutMs` | `300000` | 等待宿主工具结果的最长时间（毫秒）。范围 `5000`-`1800000`。 |
-| `qoderBridge.sdkIdleTimeoutMs` | `300000` | 等待模型消息时允许无响应的时长（毫秒）；不限制正在执行的宿主工具。 |
-| `qoderBridge.debugLogging` | `true` | 在扩展宿主日志中记录链路元数据，不记录 prompt、文件内容或令牌。 |
+| `qoderBridge.sdkIdleTimeoutMs` | `300000` | 等待模型有效进展的超时时长（毫秒）；不限制正在执行的宿主工具。 |
+| `qoderBridge.debugLogging` | `true` | 在“输出 → Qoder Bridge”记录链路元数据，不记录 prompt、文件内容或令牌。 |
 | `qoderBridge.maxNativeTools` | `91` | 单次请求暴露的宿主工具上限。 |
 | `qoderBridge.maxInlineReferenceChars` | `24000` | 选区或粘贴文本直接放入 prompt 的字符上限。 |
 

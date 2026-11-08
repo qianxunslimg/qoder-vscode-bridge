@@ -17,6 +17,133 @@ async function collect(iterable) {
   return messages;
 }
 
+test('rebuilds a lost tool session with its current user image and completed tool result', async () => {
+  const callId = 'qoder-native-late';
+  const messages = [
+    { role: vscode.LanguageModelChatMessageRole.User, content: [
+      new vscode.LanguageModelTextPart('Review this screenshot and command result.'),
+      new vscode.LanguageModelDataPart(new Uint8Array([1, 2, 3]), 'image/png'),
+    ] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [
+      new vscode.LanguageModelToolCallPart(callId, 'run_in_terminal', { command: 'printf result' }),
+    ] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [
+      new vscode.LanguageModelToolResultPart(callId, [new vscode.LanguageModelTextPart('LATE_RESULT_FIXTURE')]),
+    ] },
+  ];
+
+  assert.equal(hasImageInput(messages), true);
+  const [message] = await collect(messagesToPrompt(messages));
+  const content = message.message.content;
+  const text = content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
+  assert.match(text, /LATE_RESULT_FIXTURE/);
+  assert.match(text, /run_in_terminal/);
+  assert.match(text, /already attempted/i);
+  assert.match(text, /check results before retrying/i);
+  assert.equal(content.filter((part) => part.type === 'image').length, 1);
+  assert.equal(content.find((part) => part.type === 'image').source.data, Buffer.from([1, 2, 3]).toString('base64'));
+});
+
+test('preserves images returned by the current host tool when rebuilding a session', async () => {
+  const callId = 'qoder-native-image-result';
+  const messages = [
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Inspect the tool screenshot.')] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [new vscode.LanguageModelToolCallPart(callId, 'view_image', {})] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(callId, [
+      new vscode.LanguageModelTextPart('Screenshot from tool'),
+      new vscode.LanguageModelDataPart(new Uint8Array([4, 5, 6]), 'image/png'),
+    ])] },
+  ];
+  assert.equal(hasImageInput(messages), true);
+  const [message] = await collect(messagesToPrompt(messages));
+  const image = message.message.content.find((part) => part.type === 'image');
+  assert.equal(image.source.data, Buffer.from([4, 5, 6]).toString('base64'));
+  assert.match(message.message.content.find((part) => part.type === 'text').text, /Screenshot from tool/);
+});
+
+test('does not mistake a mixed text and tool-result callback for a new user turn', async () => {
+  const id = 'qoder-native-mixed';
+  const messages = [
+    { role: vscode.LanguageModelChatMessageRole.User, content: [
+      new vscode.LanguageModelTextPart('Review the screenshot.'),
+      new vscode.LanguageModelDataPart(new Uint8Array([7, 8, 9]), 'image/png'),
+    ] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [new vscode.LanguageModelToolCallPart(id, 'read_file', {})] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [
+      new vscode.LanguageModelTextPart('Host tool completed.'),
+      new vscode.LanguageModelToolResultPart(id, [new vscode.LanguageModelTextPart('MIXED_CALLBACK_RESULT')]),
+    ] },
+  ];
+  const prompt = messagesToPrompt(messages);
+  assert.notEqual(typeof prompt, 'string');
+  const [message] = await collect(prompt);
+  assert.ok(message.message.content.some((part) => part.type === 'image'));
+  assert.match(message.message.content.find((part) => part.type === 'text').text, /MIXED_CALLBACK_RESULT/);
+});
+
+test('preserves a long original request when a mixed tool callback follows it', () => {
+  const id = 'qoder-native-long-request';
+  const prompt = messagesToPrompt([
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart(`ORIGINAL_TASK${'x'.repeat(5_000)}ORIGINAL_END`)] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [new vscode.LanguageModelTextPart('Working on it.'), new vscode.LanguageModelToolCallPart(id, 'read_file', {})] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Tool completed.'), new vscode.LanguageModelToolResultPart(id, [new vscode.LanguageModelTextPart('RESULT')])] },
+  ], { maxPromptChars: 1_000 });
+  assert.match(prompt, /ORIGINAL_TASK/);
+  assert.match(prompt, /ORIGINAL_END/);
+  assert.match(prompt, /RESULT/);
+});
+
+test('does not include old tool output when the user has started a new turn', () => {
+  const id = 'qoder-native-old';
+  const prompt = messagesToPrompt([
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Old request')] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [new vscode.LanguageModelToolCallPart(id, 'read_file', {})] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(id, [new vscode.LanguageModelTextPart('OLD_RESULT_FIXTURE')])] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('New request')] },
+  ]);
+  assert.equal(typeof prompt, 'string');
+  assert.doesNotMatch(prompt, /OLD_RESULT_FIXTURE/);
+  assert.match(prompt, /New request/);
+});
+
+test('bounds large recovery output and keeps its beginning and end', () => {
+  const id = 'qoder-native-large';
+  const prompt = messagesToPrompt([
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Summarize the command.')] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [new vscode.LanguageModelToolCallPart(id, 'run_in_terminal', {})] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(id, [
+      new vscode.LanguageModelTextPart(`RESULT_START${'x'.repeat(100_000)}RESULT_END`),
+    ])] },
+  ], { maxPromptChars: 3_000 });
+  assert.match(prompt, /RESULT_START/);
+  assert.match(prompt, /RESULT_END/);
+  assert.match(prompt, /tool output omitted/i);
+  assert.ok(prompt.length < 5_000);
+});
+
+test('does not expose a large tool result when its recovery budget is zero', () => {
+  const id = 'qoder-native-zero-budget';
+  const prompt = messagesToPrompt([
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Summarize.')] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [new vscode.LanguageModelToolCallPart(id, 'read_file', {})] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(id, [new vscode.LanguageModelTextPart('SHOULD_NOT_LEAK')])] },
+  ], { maxPromptChars: 0 });
+  assert.doesNotMatch(prompt, /SHOULD_NOT_LEAK/);
+});
+
+test('prioritizes the complete latest tool result over older outputs during recovery', () => {
+  const first = 'qoder-native-first', last = 'qoder-native-last';
+  const prompt = messagesToPrompt([
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Inspect results.')] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [new vscode.LanguageModelToolCallPart(first, 'read_file', {})] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(first, [new vscode.LanguageModelTextPart('A'.repeat(9_000))])] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [new vscode.LanguageModelToolCallPart(last, 'run_in_terminal', {})] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(last, [new vscode.LanguageModelTextPart(`LATEST_START${'B'.repeat(12_000)}LATEST_END`)])] },
+  ], { maxPromptChars: 48_000 });
+  assert.match(prompt, /LATEST_START/);
+  assert.match(prompt, /LATEST_END/);
+});
+
 test('forwards VS Code image data as a Qoder image content block', async () => {
   const bytes = new Uint8Array([0, 1, 2, 255]);
   const prompt = messagesToPrompt([

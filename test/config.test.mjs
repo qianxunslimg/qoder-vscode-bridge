@@ -14,6 +14,19 @@ test('exposes the complete current VS Code host tool set by default', () => {
   assert.equal(readConfig().maxNativeTools, 91);
 });
 
+test('allows up to 100 turns by default without overriding a custom value', () => {
+  assert.equal(readConfig().maxTurns, 100);
+  const original = vscode.workspace.getConfiguration;
+  try {
+    vscode.workspace.getConfiguration = () => ({
+      get(key, fallback) { return key === 'maxTurns' ? 25 : fallback; },
+    });
+    assert.equal(readConfig().maxTurns, 25);
+  } finally {
+    vscode.workspace.getConfiguration = original;
+  }
+});
+
 test('keeps inline references bounded by default', () => {
   assert.equal(readConfig().maxInlineReferenceChars, 24000);
 });

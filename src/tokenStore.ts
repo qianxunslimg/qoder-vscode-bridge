@@ -9,6 +9,15 @@ export class TokenStore {
     return this.secrets.get(SECRET_KEY);
   }
 
+  public onDidChange(listener: () => void): vscode.Disposable {
+    if (typeof this.secrets.onDidChange !== 'function') {
+      return { dispose() {} };
+    }
+    return this.secrets.onDidChange((event) => {
+      if (event.key === SECRET_KEY) listener();
+    });
+  }
+
   public async set(token: string): Promise<void> {
     await this.secrets.store(SECRET_KEY, token);
   }

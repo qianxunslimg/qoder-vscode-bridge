@@ -88,7 +88,7 @@ export function readConfig(): BridgeConfig {
   );
   const maxTurns = Math.max(
     1,
-    Math.min(100, configuration.get<number>('maxTurns', 30)),
+    Math.min(100, configuration.get<number>('maxTurns', 100)),
   );
   const maxNativeTools = Math.max(
     8,
