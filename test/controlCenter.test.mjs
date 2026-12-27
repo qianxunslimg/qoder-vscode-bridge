@@ -251,6 +251,13 @@ test('renders the restored Webview with strict CSP, nonce scripts, and accessibl
   const harness = createHarness();
   try {
     const html = harness.center.html();
+    const inlineScript = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1];
+    assert.ok(inlineScript, 'missing inline Webview script');
+    assert.doesNotThrow(
+      () => new Function(inlineScript),
+      'inline Webview script must parse without syntax errors',
+    );
+    assert.ok(inlineScript.includes('data-action="retryState"'));
     const cspMatch = html.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/);
     assert.ok(cspMatch);
     const csp = cspMatch[1];
@@ -328,7 +335,8 @@ test('opens immediately, reveals the existing panel, masks email, and refreshes 
     assert.equal(panel.panelOptions.retainContextWhenHidden, true);
     assert.ok(panel.webview.html.includes('Qoder 设置'));
     assert.equal(panel.hasMessageListener, true);
-    await waitFor(() => harness.stateMessages().length >= 1);
+    await waitFor(() => harness.latestState()?.account?.cliPath === '/usr/local/bin/qodercli');
+    assert.ok(harness.stateMessages().length >= 1);
 
     const state = harness.latestState();
     assert.equal(state.patConfigured, false);
@@ -377,7 +385,8 @@ test('never exposes PATs or raw emails from status failures', async () => {
   });
   try {
     harness.center.open();
-    await waitFor(() => harness.stateMessages().length >= 1);
+    await waitFor(() => Boolean(harness.latestState()?.account?.probeError
+      && harness.latestState()?.account?.statusError));
     const state = harness.latestState();
     assert.equal(state.patConfigured, true);
     assert.equal(state.account.emailMasked, undefined);
@@ -393,6 +402,68 @@ test('never exposes PATs or raw emails from status failures', async () => {
     ]) {
       assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
     }
+    harness.center.dispose();
+  } finally {
+    harness.restore();
+  }
+});
+
+test('posts cached state immediately before slow CLI probes resolve', async () => {
+  let resolveProbe;
+  let resolveStatus;
+  const harness = createHarness({
+    provider: {
+      getProbeInfo() {
+        return new Promise((resolve) => { resolveProbe = resolve; });
+      },
+      getCliStatus() {
+        return new Promise((resolve) => { resolveStatus = resolve; });
+      },
+    },
+  });
+  try {
+    harness.center.open();
+    await waitFor(() => harness.stateMessages().length >= 1, 200);
+    const first = harness.latestState();
+    assert.ok(first);
+    assert.deepEqual(first.account, {});
+    assert.equal(first.patConfigured, false);
+    assert.equal(first.loadedFromQoder, true);
+    assert.deepEqual(first.models.map((model) => model.id), ['gmodel']);
+    assert.equal(first.usageStatus, 'not-loaded');
+    assert.equal(harness.provider.calls.catalog >= 1, true);
+
+    resolveProbe({ cliPath: '/usr/local/bin/qodercli', version: '1.1.109', helpAvailable: true });
+    resolveStatus({ ...accountFixture });
+    await waitFor(() => harness.latestState()?.account?.loggedIn === true);
+    const updated = harness.latestState();
+    assert.equal(updated.account.cliPath, '/usr/local/bin/qodercli');
+    assert.equal(updated.account.cliVersion, '1.1.109');
+    assert.equal(updated.account.emailMasked, 'al***@example.com');
+    assert.deepEqual(updated.models.map((model) => model.id), ['gmodel']);
+    harness.center.dispose();
+  } finally {
+    harness.restore();
+  }
+});
+
+test('reports a sanitized error with retry action when initial state fails', async () => {
+  const harness = createHarness({
+    provider: {
+      async getCatalogSnapshot() {
+        throw new Error('catalog exploded for user@example.com');
+      },
+    },
+  });
+  try {
+    harness.center.open();
+    await waitFor(() => harness.messages.some((message) => message?.type === 'error'));
+    const error = harness.messages.filter((message) => message?.type === 'error').at(-1);
+    assert.match(error.message, /catalog exploded for us\*\*\*@example\.com/);
+    assert.equal(error.message.includes('user@example.com'), false);
+    const html = harness.panel().webview.html;
+    assert.ok(html.includes('data-action="retryState"'));
+    assert.ok(html.includes('读取 Qoder 状态失败，请重试'));
     harness.center.dispose();
   } finally {
     harness.restore();

@@ -3,7 +3,12 @@ import test from 'node:test';
 
 import '../scripts/vscode-mock-require.cjs';
 
-const { QoderUsageStatusBar } = await import('../out/usageStatusBar.js');
+const {
+  QoderUsageStatusBar,
+  REFRESH_INTERVAL_MS,
+  RETRY_DELAYS_MS,
+  retryDelayMs,
+} = await import('../out/usageStatusBar.js');
 
 function fixture(initial = { turnCount: 0, totalCredits: 0 }, options = {}) {
   const item = {
@@ -259,6 +264,139 @@ test('synchronous refreshUsage errors do not break start', () => {
     f.bar.start();
     assert.equal(f.item.text, 'Qoder 2 credits');
   } finally {
+    f.bar.dispose();
+  }
+});
+
+const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
+
+test('retryDelayMs uses capped exponential backoff with ±10% jitter', () => {
+  assert.deepEqual([...RETRY_DELAYS_MS], [60_000, 120_000, 240_000, 600_000]);
+  assert.equal(retryDelayMs(1, () => 0.5), 60_000);
+  assert.equal(retryDelayMs(2, () => 0.5), 120_000);
+  assert.equal(retryDelayMs(3, () => 0.5), 240_000);
+  assert.equal(retryDelayMs(4, () => 0.5), 600_000);
+  assert.equal(retryDelayMs(9, () => 0.5), 600_000);
+  assert.equal(retryDelayMs(1, () => 0), 54_000);
+  assert.equal(retryDelayMs(1, () => 1), 66_000);
+});
+
+test('background polling refreshes every 5 minutes and stops cleanly on dispose', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture({ turnCount: 1, totalCredits: 3 });
+  try {
+    f.bar.start();
+    assert.equal(f.usageRefreshes, 1);
+    await flushMicrotasks();
+
+    t.mock.timers.tick(REFRESH_INTERVAL_MS - 1);
+    await flushMicrotasks();
+    assert.equal(f.usageRefreshes, 1);
+
+    t.mock.timers.tick(1);
+    await flushMicrotasks();
+    assert.equal(f.usageRefreshes, 2);
+
+    f.bar.dispose();
+    t.mock.timers.tick(REFRESH_INTERVAL_MS * 4);
+    await flushMicrotasks();
+    assert.equal(f.usageRefreshes, 2);
+  } finally {
+    f.bar.dispose();
+  }
+});
+
+test('background polling backs off on errors and resets to 5 minutes after success', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const originalRandom = Math.random;
+  Math.random = () => 0.5;
+  let fail = true;
+  const f = fixture({ turnCount: 1, totalCredits: 1 }, {
+    refreshUsage: async () => {
+      if (fail) throw new Error('offline');
+    },
+  });
+  try {
+    f.bar.start();
+    assert.equal(f.usageRefreshes, 1);
+    await flushMicrotasks();
+
+    for (const delay of RETRY_DELAYS_MS) {
+      const before = f.usageRefreshes;
+      t.mock.timers.tick(delay - 1);
+      await flushMicrotasks();
+      assert.equal(f.usageRefreshes, before);
+      t.mock.timers.tick(1);
+      await flushMicrotasks();
+      assert.equal(f.usageRefreshes, before + 1);
+    }
+
+    fail = false;
+    const beforeSuccess = f.usageRefreshes;
+    t.mock.timers.tick(RETRY_DELAYS_MS.at(-1));
+    await flushMicrotasks();
+    assert.equal(f.usageRefreshes, beforeSuccess + 1);
+
+    t.mock.timers.tick(REFRESH_INTERVAL_MS - 1);
+    await flushMicrotasks();
+    assert.equal(f.usageRefreshes, beforeSuccess + 1);
+    t.mock.timers.tick(1);
+    await flushMicrotasks();
+    assert.equal(f.usageRefreshes, beforeSuccess + 2);
+  } finally {
+    Math.random = originalRandom;
+    f.bar.dispose();
+  }
+});
+
+test('background polling never overlaps an in-flight refresh', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const f = fixture({ turnCount: 1, totalCredits: 2 }, {
+    refreshUsage: () => pending,
+  });
+  try {
+    f.bar.start();
+    assert.equal(f.usageRefreshes, 1);
+    await flushMicrotasks();
+    t.mock.timers.tick(REFRESH_INTERVAL_MS * 3);
+    await flushMicrotasks();
+    assert.equal(f.usageRefreshes, 1);
+
+    release();
+    await flushMicrotasks();
+    t.mock.timers.tick(REFRESH_INTERVAL_MS);
+    await flushMicrotasks();
+    assert.equal(f.usageRefreshes, 2);
+  } finally {
+    f.bar.dispose();
+  }
+});
+
+test('background timer is unrefed when the runtime supports it', async () => {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  let unrefCalls = 0;
+  let cleared = 0;
+  let scheduled;
+  globalThis.setTimeout = (fn, delay) => {
+    scheduled = { fn, delay, unref() { unrefCalls += 1; } };
+    return scheduled;
+  };
+  globalThis.clearTimeout = () => { cleared += 1; };
+  const f = fixture({ turnCount: 1, totalCredits: 2 });
+  try {
+    f.bar.start();
+    await flushMicrotasks();
+    assert.ok(scheduled);
+    assert.equal(scheduled.delay, REFRESH_INTERVAL_MS);
+    assert.equal(unrefCalls, 1);
+    f.bar.dispose();
+    assert.equal(cleared, 1);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
     f.bar.dispose();
   }
 });

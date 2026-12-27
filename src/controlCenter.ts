@@ -21,6 +21,38 @@ import type { UsageSnapshot } from './usagePresentation.js';
 import type { QoderCreditsSnapshot } from './usageStatusBar.js';
 
 const GITHUB_REPOSITORY_URL = 'https://github.com/qianxunslimg/qoder-vscode-bridge';
+export const PROBE_TIMEOUT_MS = 15_000;
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  label: string,
+  timeoutMs = PROBE_TIMEOUT_MS,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`${label}超时（${Math.max(1, Math.round(timeoutMs / 1000))}s），可重试`));
+    }, timeoutMs);
+    const unrefable = timer as unknown as { unref?: () => void } | undefined;
+    if (typeof unrefable?.unref === 'function') unrefable.unref();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 type SettingKey =
   | 'includePartialMessages'
@@ -219,6 +251,9 @@ export class QoderControlCenter implements vscode.Disposable {
   private catalogStatus: ControlCenterState['catalogStatus'] = 'idle';
   private catalogMessage: string | undefined;
   private settingUpdates: Promise<void> = Promise.resolve();
+  private lastAccount: AccountSnapshot | undefined;
+  private accountRequestId = 0;
+  private accountRefresh: Promise<void> | undefined;
 
   public constructor(
     private readonly context: vscode.ExtensionContext,
@@ -286,6 +321,9 @@ export class QoderControlCenter implements vscode.Disposable {
   public dispose(): void {
     this.usageRequestId += 1;
     this.catalogRequestId += 1;
+    this.accountRequestId += 1;
+    this.lastAccount = undefined;
+    this.accountRefresh = undefined;
     this.panel?.dispose();
     this.panel = undefined;
     this.latestState = undefined;
@@ -306,6 +344,9 @@ export class QoderControlCenter implements vscode.Disposable {
   public accountChanged(): void {
     this.usageRequestId += 1;
     this.catalogRequestId += 1;
+    this.accountRequestId += 1;
+    this.lastAccount = undefined;
+    this.accountRefresh = undefined;
     this.catalogStatus = 'idle';
     this.catalogMessage = undefined;
     if (!this.panel) {
@@ -347,6 +388,7 @@ export class QoderControlCenter implements vscode.Disposable {
     const type = stringValue(message.type);
     switch (type) {
       case 'ready':
+      case 'retryState':
         await this.sendState(false);
         void this.sendStateWithUsage({ refreshCatalog: true, forceUsage: false });
         return;
@@ -359,6 +401,9 @@ export class QoderControlCenter implements vscode.Disposable {
       case 'setPat':
         this.usageRequestId += 1;
         this.catalogRequestId += 1;
+        this.accountRequestId += 1;
+        this.lastAccount = undefined;
+        this.accountRefresh = undefined;
         this.catalogStatus = 'idle';
         this.catalogMessage = undefined;
         await vscode.commands.executeCommand('qoderBridge.setPat');
@@ -369,6 +414,9 @@ export class QoderControlCenter implements vscode.Disposable {
       case 'clearPat':
         this.usageRequestId += 1;
         this.catalogRequestId += 1;
+        this.accountRequestId += 1;
+        this.lastAccount = undefined;
+        this.accountRefresh = undefined;
         this.catalogStatus = 'idle';
         this.catalogMessage = undefined;
         await vscode.commands.executeCommand('qoderBridge.clearPat');
@@ -624,10 +672,16 @@ export class QoderControlCenter implements vscode.Disposable {
       statusError?: string;
     } = {};
     const probePromise = typeof provider.getProbeInfo === 'function'
-      ? Promise.resolve().then(() => provider.getProbeInfo!(false))
+      ? withTimeout(
+          Promise.resolve().then(() => provider.getProbeInfo!(false)),
+          'qodercli 探测',
+        )
       : Promise.resolve(undefined);
     const statusPromise = typeof provider.getCliStatus === 'function'
-      ? Promise.resolve().then(() => provider.getCliStatus!(false))
+      ? withTimeout(
+          Promise.resolve().then(() => provider.getCliStatus!(false)),
+          'qodercli status ',
+        )
       : Promise.resolve(undefined);
     const [probe, status] = await Promise.allSettled([probePromise, statusPromise]);
     if (probe.status === 'fulfilled' && probe.value) {
@@ -650,14 +704,20 @@ export class QoderControlCenter implements vscode.Disposable {
     return account;
   }
 
-  private async state(allowNetwork = true): Promise<ControlCenterState> {
+  private async state(
+    allowNetwork = true,
+    account: AccountSnapshot = this.lastAccount ?? {},
+  ): Promise<ControlCenterState> {
     const provider = this.provider as Partial<QoderModelProvider>;
-    const [snapshot, pat, account] = await Promise.all([
-      provider.getCatalogSnapshot
-        ? provider.getCatalogSnapshot({ force: false, allowNetwork })
-        : Promise.resolve({ models: [], loadedFromQoder: false, refreshedAt: Date.now() }),
+    const catalogPromise = provider.getCatalogSnapshot
+      ? withTimeout(
+          Promise.resolve().then(() => provider.getCatalogSnapshot!({ force: false, allowNetwork })),
+          '模型目录读取',
+        )
+      : Promise.resolve({ models: [], loadedFromQoder: false, refreshedAt: Date.now() });
+    const [snapshot, pat] = await Promise.all([
+      catalogPromise,
       this.tokenStore.get().catch(() => undefined),
-      this.accountSnapshot(),
     ]);
     const config = readConfig();
     const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -716,7 +776,54 @@ export class QoderControlCenter implements vscode.Disposable {
         type: 'error',
         message: sanitizeMessage(error),
       });
+      return;
     }
+    if (this.panel) void this.refreshAccount();
+  }
+
+  private refreshAccount(): Promise<void> {
+    if (!this.panel) {
+      return Promise.resolve();
+    }
+    if (this.accountRefresh) {
+      return this.accountRefresh;
+    }
+    const accountRequestId = this.accountRequestId;
+    let task: Promise<void>;
+    task = (async () => {
+      let account: AccountSnapshot;
+      try {
+        account = await this.accountSnapshot();
+      } catch {
+        return;
+      }
+      if (accountRequestId !== this.accountRequestId || !this.panel) return;
+      this.lastAccount = account;
+      try {
+        const next = await this.state(false, account);
+        if (accountRequestId !== this.accountRequestId || !this.panel) return;
+        const previous = this.latestState;
+        await this.postState({
+          ...next,
+          catalogStatus: this.catalogStatus,
+          catalogMessage: this.catalogMessage,
+          usageStatus: previous?.usageStatus ?? next.usageStatus,
+          usageMessage: previous?.usageMessage,
+          usageUpdatedAt: previous?.usageUpdatedAt,
+          usage: previous?.usage,
+        });
+      } catch (error) {
+        if (accountRequestId !== this.accountRequestId || !this.panel) return;
+        await this.panel.webview.postMessage({
+          type: 'error',
+          message: sanitizeMessage(error),
+        });
+      }
+    })().catch(() => undefined).finally(() => {
+      if (this.accountRefresh === task) this.accountRefresh = undefined;
+    });
+    this.accountRefresh = task;
+    return task;
   }
 
   private async refreshCatalog(force: boolean): Promise<void> {
@@ -728,7 +835,12 @@ export class QoderControlCenter implements vscode.Disposable {
       await this.postState({ ...this.latestState, catalogStatus: 'loading', catalogMessage: undefined });
     }
     try {
-      if (force) await this.provider.refreshModels();
+      if (force) {
+        await withTimeout(
+          Promise.resolve().then(() => this.provider.refreshModels()),
+          '模型目录刷新',
+        );
+      }
       const next = await this.state(!force);
       if (!this.panel || requestId !== this.catalogRequestId) return;
       this.catalogStatus = next.loadedFromQoder ? 'loaded' : 'error';
@@ -784,7 +896,10 @@ export class QoderControlCenter implements vscode.Disposable {
     try {
       let usage: UsageSnapshot | undefined;
       if (typeof provider.fetchUsageSnapshot === 'function') {
-        usage = await provider.fetchUsageSnapshot({ force: options.forceUsage });
+        usage = await withTimeout(
+          Promise.resolve().then(() => provider.fetchUsageSnapshot!({ force: options.forceUsage })),
+          'Qoder 用量读取',
+        );
       } else if (typeof provider.getUsageSnapshot === 'function') {
         usage = await provider.getUsageSnapshot();
       }
@@ -953,19 +1068,28 @@ export class QoderControlCenter implements vscode.Disposable {
   <script nonce="${pageNonce}">
     const vscode = acquireVsCodeApi();
     let currentState;
+    let lastError = '';
     let query = '';
     let settingsOpen = false;
+    const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const feedback = (message, error = false) => {
       const element = document.getElementById('feedback');
-      element.textContent = message;
       element.className = error ? 'notice warn' : 'notice';
+      if (error && message) {
+        element.innerHTML = escapeHtml(message) + ' <button type="button" data-action="retryState">重试</button>';
+      } else {
+        element.textContent = message;
+      }
       element.hidden = !message;
     };
     const catalogButtons = (loading) => document.querySelectorAll('[data-action="refreshModels"]').forEach((button) => {
       button.disabled = loading;
       button.textContent = loading ? '刷新中…' : (button.classList?.contains('primary') ? '刷新模型目录' : '刷新');
     });
-    const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const renderError = () => {
+      const message = lastError || '读取 Qoder 状态失败，请重试';
+      document.getElementById('app').innerHTML = '<div class="notice warn"><span>' + escapeHtml(message) + '</span> <button type="button" class="primary" data-action="retryState">重试</button></div>';
+    };
     const formatTokenCount = (${formatTokenCount.toString()});
     const maxReasoningEffort = (${maxReasoningEffort.toString()});
     const tokenLabel = (value) => {
@@ -1176,6 +1300,10 @@ export class QoderControlCenter implements vscode.Disposable {
       if (!target || target.disabled) return;
       event.preventDefault();
       event.stopPropagation();
+      if (target.dataset.action === 'retryState') {
+        lastError = '';
+        feedback('');
+      }
       if (target.dataset.action === 'refreshUsage') {
         target.disabled = true;
         target.textContent = '读取中…';
@@ -1219,9 +1347,18 @@ export class QoderControlCenter implements vscode.Disposable {
       }
     });
     window.addEventListener('message', (event) => {
-      if (event.data?.type === 'state') render(event.data.state);
+      if (event.data?.type === 'state') {
+        lastError = '';
+        render(event.data.state);
+      }
       if (event.data?.type === 'saved') feedback('已保存到用户设置');
-      if (event.data?.type === 'error') { feedback(event.data.message, true); catalogButtons(false); }
+      if (event.data?.type === 'error') {
+        const message = event.data.message || '读取 Qoder 状态失败，请重试';
+        lastError = message;
+        feedback(message, true);
+        catalogButtons(false);
+        if (!currentState) renderError();
+      }
     });
     vscode.postMessage({ type: 'ready' });
   </script>

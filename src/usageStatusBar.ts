@@ -57,9 +57,24 @@ function bucketTooltipLines(label: string, bucket: UsageBucketSnapshot, remainin
   ];
 }
 
+export const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+export const RETRY_DELAYS_MS = [60_000, 120_000, 240_000, 600_000] as const;
+const RETRY_JITTER_RATIO = 0.1;
+
+export function retryDelayMs(failureCount: number, random: () => number = Math.random): number {
+  const index = Math.max(0, Math.min(Math.max(1, failureCount) - 1, RETRY_DELAYS_MS.length - 1));
+  const base = RETRY_DELAYS_MS[index];
+  const jitter = (random() * 2 - 1) * RETRY_JITTER_RATIO;
+  return Math.max(1_000, Math.round(base * (1 + jitter)));
+}
+
 export class QoderUsageStatusBar implements vscode.Disposable {
   private subscription?: vscode.Disposable;
   private usageSubscription?: vscode.Disposable;
+  private timer?: ReturnType<typeof setTimeout>;
+  private inFlight = false;
+  private failureCount = 0;
+  private usageRequestId = 0;
   private disposed = false;
 
   constructor(
@@ -80,8 +95,10 @@ export class QoderUsageStatusBar implements vscode.Disposable {
   }
 
   public reset(): void {
+    if (this.disposed) return;
+    this.failureCount = 0;
     this.refresh();
-    this.requestUsageRefresh();
+    this.requestUsageRefresh(true);
   }
 
   public refresh(): void {
@@ -175,22 +192,68 @@ export class QoderUsageStatusBar implements vscode.Disposable {
     this.item.tooltip = tooltip.join('\n');
   }
 
-  private requestUsageRefresh(): void {
+  private requestUsageRefresh(force = false): void {
     if (this.disposed) return;
-    const refresh = this.source.refreshUsage;
-    if (typeof refresh !== 'function') return;
+    if (this.inFlight && !force) return;
+    this.clearTimer();
+    const requestId = ++this.usageRequestId;
+    this.inFlight = true;
+    let result: Promise<unknown>;
+    let syncFailure = false;
     try {
-      const result = refresh.call(this.source);
-      if (result && typeof (result as Promise<unknown>).catch === 'function') {
-        void (result as Promise<unknown>).catch(() => undefined);
-      }
+      const refresh = this.source.refreshUsage;
+      result = typeof refresh === 'function'
+        ? Promise.resolve(refresh.call(this.source))
+        : Promise.resolve();
     } catch {
-      // Live usage refresh failure keeps the local session fallback.
+      syncFailure = true;
+      result = Promise.resolve();
+    }
+    let failed = syncFailure;
+    result.then(
+      () => { failed = syncFailure; },
+      () => { failed = true; },
+    ).then(() => {
+      if (this.disposed || requestId !== this.usageRequestId) return;
+      this.inFlight = false;
+      if (failed) {
+        this.failureCount += 1;
+      } else {
+        this.failureCount = 0;
+        this.refresh();
+      }
+      this.scheduleNext();
+    });
+  }
+
+  private scheduleNext(): void {
+    if (this.disposed) return;
+    this.clearTimer();
+    const delay = this.failureCount > 0
+      ? retryDelayMs(this.failureCount)
+      : REFRESH_INTERVAL_MS;
+    const timer = setTimeout(() => {
+      if (this.timer !== timer) return;
+      this.timer = undefined;
+      this.requestUsageRefresh();
+    }, delay);
+    this.timer = timer;
+    const unrefable = timer as unknown as { unref?: () => void } | undefined;
+    if (typeof unrefable?.unref === 'function') unrefable.unref();
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
     }
   }
 
   public dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
+    this.usageRequestId += 1;
+    this.clearTimer();
     this.subscription?.dispose();
     this.subscription = undefined;
     this.usageSubscription?.dispose();
