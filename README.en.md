@@ -72,7 +72,7 @@ Per-model overrides live in user setting `qoderBridge.modelOverrides` keyed by m
 | `qoderBridge.nativeToolResultTimeoutMs` | `300000` | Maximum wait for a host-tool result in ms, range `5000`-`1800000`; timeout cancels the request with a warning. |
 | `qoderBridge.sdkIdleTimeoutMs` | `300000` | Idle timeout for `qodercli` progress in ms, range `30000`-`1800000`; paused while waiting on a host tool. |
 | `qoderBridge.debugLogging` | `true` | Write metadata events to Output → Qoder Bridge; prompts, file contents, paths, tokens, and MCP tokens are omitted. |
-| `qoderBridge.maxNativeTools` | `91` | Maximum host tools exposed to one request, range `8`-`128`; terminal and core tools win, and truncation warns once per limit. |
+| `qoderBridge.maxNativeTools` | `128` | Maximum host tools exposed to one request, range `8`-`128`; terminal and core tools win, and truncation warns once per limit. |
 | `qoderBridge.maxInlineReferenceChars` | `24000` | Maximum characters copied into the prompt for selections/pasted text, range `0`-`100000`. |
 
 ### Files, images, and tools

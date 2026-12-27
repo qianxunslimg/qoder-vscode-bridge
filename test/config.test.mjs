@@ -35,7 +35,7 @@ test('defaults match the qodercli bridge configuration', () => {
   assert.equal(config.sdkIdleTimeoutMs, DEFAULT_SDK_IDLE_TIMEOUT_MS);
   assert.equal(config.debugLogging, true);
   assert.equal(config.maxNativeTools, DEFAULT_MAX_NATIVE_TOOLS);
-  assert.equal(config.maxNativeTools, 91);
+  assert.equal(config.maxNativeTools, 128);
   assert.equal(config.maxInlineReferenceChars, DEFAULT_MAX_INLINE_REFERENCE_CHARS);
   assert.equal(config.maxInlineReferenceChars, 24_000);
   assert.deepEqual(REASONING_EFFORTS, ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'off']);

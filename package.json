@@ -155,7 +155,7 @@
           "type": "number",
           "minimum": 8,
           "maximum": 128,
-          "default": 91,
+          "default": 128,
           "description": "Maximum number of VS Code host tools exposed to one Qoder request. Selection is deterministic and keeps terminal and core coding tools first. When host tools exceed this limit, extras are truncated with a one-time warning per limit."
         },
         "qoderBridge.maxInlineReferenceChars": {

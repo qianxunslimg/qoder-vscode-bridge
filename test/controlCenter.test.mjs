@@ -350,7 +350,7 @@ test('opens immediately, reveals the existing panel, masks email, and refreshes 
     assert.equal(state.models[0].maxContextWindow, 1_000_000);
     assert.equal(state.models[0].availableContextWindows.length, 3);
     assert.equal(state.config.nativeToolLoop, true);
-    assert.equal(state.config.maxNativeTools, 91);
+    assert.equal(state.config.maxNativeTools, 128);
     assert.deepEqual(state.sessionCredits, { turnCount: 2, totalCredits: 12.5, lastCredits: 0.5 });
     const serialized = JSON.stringify(harness.messages);
     assert.equal(serialized.includes('alice.smith@example.com'), false);

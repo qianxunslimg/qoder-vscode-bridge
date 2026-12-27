@@ -4,7 +4,7 @@ import { DEFAULT_SDK_IDLE_TIMEOUT_MS } from './sdkIdleTimeout.js';
 export { DEFAULT_SDK_IDLE_TIMEOUT_MS };
 
 export const DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS = 300_000;
-export const DEFAULT_MAX_NATIVE_TOOLS = 91;
+export const DEFAULT_MAX_NATIVE_TOOLS = 128;
 export const DEFAULT_MAX_INLINE_REFERENCE_CHARS = 24_000;
 
 export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'off';

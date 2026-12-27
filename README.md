@@ -72,7 +72,7 @@
 | `qoderBridge.nativeToolResultTimeoutMs` | `300000` | 等待宿主工具结果的最长时间（毫秒），范围 `5000`-`1800000`；超时取消本次请求并提示。 |
 | `qoderBridge.sdkIdleTimeoutMs` | `300000` | `qodercli` 无有效进展的超时（毫秒），范围 `30000`-`1800000`；等待宿主工具期间暂停计时。 |
 | `qoderBridge.debugLogging` | `true` | 向“输出 → Qoder Bridge”写入元数据日志；不记录 prompt、文件内容、路径、令牌或 MCP Token。 |
-| `qoderBridge.maxNativeTools` | `91` | 单次请求暴露的宿主工具上限，范围 `8`-`128`；优先保留终端与核心工具，超限时按上限仅警告一次。 |
+| `qoderBridge.maxNativeTools` | `128` | 单次请求暴露的宿主工具上限，范围 `8`-`128`；优先保留终端与核心工具，超限时按上限仅警告一次。 |
 | `qoderBridge.maxInlineReferenceChars` | `24000` | 将选区/粘贴文本直接放入 prompt 的字符上限，范围 `0`-`100000`。 |
 
 ### 文件、图片与工具
