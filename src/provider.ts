@@ -32,6 +32,7 @@ import {
 } from './messageAdapter.js';
 import {
   buildModelQueryOptions,
+  effectiveInputTokens,
   fallbackModelDescriptors,
   modelDescriptorFromName,
   descriptorsFromMetadata,
@@ -40,6 +41,7 @@ import {
   type QoderModelDescriptor,
 } from './modelCatalog.js';
 import { descriptorToInformation } from './modelInformation.js';
+import { DEFAULT_PROMPT_CHAR_BUDGET } from './promptPolicy.js';
 import {
   selectNativeToolsWithReport,
   type NativeToolSelectionReport,
@@ -390,7 +392,8 @@ export class QoderModelProvider implements vscode.Disposable {
     if (vscode.workspace.isTrusted === false) {
       throw new Error('Trust this workspace before sending a request to Qoder.');
     }
-    if (hasImageInput(messages) && model.capabilities?.imageInput === false) {
+    const supportsImages = model.capabilities?.imageInput !== false;
+    if (!supportsImages && hasImageInput(messages)) {
       throw new Error('The selected Qoder model does not support image input.');
     }
 
@@ -498,7 +501,12 @@ export class QoderModelProvider implements vscode.Disposable {
       }
     }
 
+    const inputTokens = effectiveInputTokens(descriptor, modelSelection);
     const promptInput = messagesToPrompt(messages, {
+      maxPromptChars: Number.isFinite(inputTokens)
+        ? Math.min(750_000, Math.max(DEFAULT_PROMPT_CHAR_BUDGET, Math.floor(inputTokens * 3)))
+        : DEFAULT_PROMPT_CHAR_BUDGET,
+      includeHistoricalImages: supportsImages,
       maxInlineChars: config.maxInlineReferenceChars,
       workspacePath,
     });

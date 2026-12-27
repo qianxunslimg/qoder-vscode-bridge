@@ -230,6 +230,32 @@ test('uses assistant blocks when partial messages are disabled', async () => {
   }
 });
 
+test('streams assistant blocks before the result when requested partials are unsupported', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'args.jsonl');
+  const output = collectSink();
+  let textAtResult;
+  const session = new CliSession({
+    cliPath: fake.cliPath,
+    model: 'Auto',
+    prompt: 'unsupported partials',
+    includePartialMessages: true,
+    capabilities: { ...DEFAULT_CLI_CAPABILITIES, includePartialMessages: false },
+    env: { ...process.env, FAKE_QODER_ARGS_FILE: recordFile, FAKE_QODER_TEXT: 'final-only' },
+    onResult() { textAtResult = output.text.join(''); },
+  });
+  try {
+    const boundary = await session.start(output.sink);
+    assert.equal(fake.readRecords(recordFile)[0].args.includes('--include-partial-messages'), false);
+    assert.equal(textAtResult, 'assistant-fallback-text');
+    assert.deepEqual(output.thinking, ['assistant-hidden-reasoning']);
+    assert.equal(boundary.text, 'final-only');
+  } finally {
+    await session.close();
+    rmFake(fake);
+  }
+});
+
 test('surfaces CLI result errors with structured telemetry cleanup', async () => {
   const fake = createFakeQoderCli();
   try {

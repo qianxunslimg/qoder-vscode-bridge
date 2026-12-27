@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { compactPromptEntries, type PromptEntry } from './promptPolicy.js';
+import { compactPromptEntries, DEFAULT_PROMPT_CHAR_BUDGET, type PromptEntry } from './promptPolicy.js';
 import {
   imageDataFromUnknown,
   isHiddenReasoningPart,
@@ -22,6 +22,7 @@ export type QoderPromptInput = string | AsyncIterable<QoderUserMessage>;
 
 export interface PromptRenderOptions extends ReferenceRenderOptions {
   readonly maxPromptChars?: number;
+  readonly includeHistoricalImages?: boolean;
   readonly workspacePath?: string;
 }
 
@@ -45,11 +46,20 @@ type QoderContentBlock =
   | QoderTextContentBlock
   | QoderImageContentBlock;
 
+const MAX_HISTORICAL_IMAGES = 2;
+const MAX_HISTORICAL_IMAGE_BYTES = 4 * 1024 * 1024;
+
+interface PromptImages {
+  readonly blocks: QoderImageContentBlock[];
+  remainingBytes?: number;
+}
+
 function latestUserMessageIndex(
   messages: readonly vscode.LanguageModelChatRequestMessage[],
+  before = messages.length,
 ): number {
   let mixedCallbackFallback = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
+  for (let index = before - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message.role !== vscode.LanguageModelChatMessageRole.User ||
         message.content.length === 0) {
@@ -74,7 +84,7 @@ function latestUserMessageIndex(
       mixedCallbackFallback = index;
     }
   }
-  return mixedCallbackFallback;
+  return before === messages.length ? mixedCallbackFallback : -1;
 }
 
 export function hasImageInput(
@@ -90,31 +100,10 @@ export function hasImageInput(
   );
 }
 
-function unknownImageBlock(
-  part: unknown,
-): QoderImageContentBlock | undefined {
-  const image = imageDataFromUnknown(part);
-  if (!image) {
-    return undefined;
-  }
-  return {
-    type: 'image',
-    source: {
-      type: 'base64',
-      media_type: image.mimeType,
-      data:
-        typeof image.data === 'string'
-          ? image.data
-          : Buffer.from(image.data).toString('base64'),
-    },
-  };
-}
-
 function partToText(
   part: unknown,
-  images: QoderImageContentBlock[],
+  images: PromptImages | undefined,
   options: ReferenceRenderOptions,
-  includeImage: boolean,
 ): string {
   if (isHiddenReasoningPart(part)) {
     return '';
@@ -132,34 +121,31 @@ function partToText(
     return '';
   }
 
-  if (part instanceof vscode.LanguageModelDataPart) {
-    if (part.mimeType.startsWith('image/')) {
-      if (!includeImage) {
-        return '[历史图片已省略]';
-      }
-      images.push({
-        type: 'image',
-        source: {
-          type: 'base64',
-          media_type: part.mimeType,
-          data: Buffer.from(part.data).toString('base64'),
-        },
-      });
-      return '';
-    }
-    return renderDataPart(part.mimeType, part.data, options);
-  }
-
-  const image = unknownImageBlock(part);
+  const image = imageDataFromUnknown(part);
   if (image) {
-    if (!includeImage) {
-      return '[历史图片已省略]';
+    if (!images) return '[historical image omitted]';
+    const { data, mimeType } = image;
+    if (images.remainingBytes !== undefined) {
+      const bytes = typeof data === 'string' ? Buffer.byteLength(data, 'base64') : data.byteLength;
+      if (images.blocks.length >= MAX_HISTORICAL_IMAGES || bytes > images.remainingBytes) {
+        return '[historical image omitted]';
+      }
+      images.remainingBytes -= bytes;
     }
-    images.push(image);
+    images.blocks.push({
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: mimeType,
+        data: typeof data === 'string' ? data : Buffer.from(data).toString('base64'),
+      },
+    });
     return '';
   }
 
-  return renderUnknownPart(part, options);
+  return part instanceof vscode.LanguageModelDataPart
+    ? renderDataPart(part.mimeType, part.data, options)
+    : renderUnknownPart(part, options);
 }
 
 function roleToText(role: vscode.LanguageModelChatMessageRole): string {
@@ -171,21 +157,20 @@ function roleToText(role: vscode.LanguageModelChatMessageRole): string {
 export function messageToText(
   message: vscode.LanguageModelChatRequestMessage,
 ): string {
-  const entry = messageToPromptEntry(message, [], {}, true);
+  const entry = messageToPromptEntry(message, { blocks: [] }, {});
   return `[${entry.label}]\n${entry.text}`;
 }
 
 function messageToPromptEntry(
   message: vscode.LanguageModelChatRequestMessage,
-  images: QoderImageContentBlock[],
+  images: PromptImages | undefined,
   options: ReferenceRenderOptions,
-  includeImages: boolean,
 ): PromptEntry {
   const name = message.name ? ` (${message.name})` : '';
   return {
     label: `${roleToText(message.role)}${name}`,
     text: message.content
-      .map((part) => partToText(part, images, options, includeImages))
+      .map((part) => partToText(part, images, options))
       .join(''),
   };
 }
@@ -193,7 +178,7 @@ function messageToPromptEntry(
 function recoveryToolContext(
   messages: readonly vscode.LanguageModelChatRequestMessage[],
   latestUserIndex: number,
-  images: QoderImageContentBlock[],
+  images: PromptImages,
   options: PromptRenderOptions,
 ): string {
   const last = messages.at(-1);
@@ -220,7 +205,7 @@ function recoveryToolContext(
   const requestedPromptChars = options.maxPromptChars;
   const promptChars = typeof requestedPromptChars === 'number' && Number.isFinite(requestedPromptChars)
     ? requestedPromptChars
-    : 48_000;
+    : DEFAULT_PROMPT_CHAR_BUDGET;
   const maxChars = Math.max(0, Math.min(16_000, Math.floor(promptChars / 3)));
   const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
   const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
@@ -258,7 +243,7 @@ function recoveryToolContext(
     if (call) {
       try { input = JSON.stringify(call.input).slice(0, 2_000); } catch { input = '[unavailable]'; }
     }
-    const content = result.content.map((part) => boundedText(partToText(part, images, options, true), maxChars)).filter(Boolean).join('\n');
+    const content = result.content.map((part) => boundedText(partToText(part, images, options), maxChars)).filter(Boolean).join('\n');
     return `[${call?.name ?? 'host tool'}${input ? ` ${input}` : ''}]\n${content || '[image or empty result]'}`;
   });
   if (!entries.length) return '';
@@ -282,17 +267,18 @@ export function messagesToPrompt(
   messages: readonly vscode.LanguageModelChatRequestMessage[],
   options: PromptRenderOptions = {},
 ): QoderPromptInput {
-  const images: QoderImageContentBlock[] = [];
+  const images: PromptImages = { blocks: [] };
+  const previousImages: PromptImages = { blocks: [], remainingBytes: MAX_HISTORICAL_IMAGE_BYTES };
   const latestUserIndex = latestUserMessageIndex(messages);
-  const entries = messages.map((message, index) =>
-    messageToPromptEntry(
-      message,
-      images,
-      options,
-      index === latestUserIndex ||
-        (index === messages.length - 1 && message.content.some((part) => part instanceof vscode.LanguageModelToolResultPart)),
-    ),
-  );
+  const previousUserIndex = options.includeHistoricalImages === false
+    ? -1
+    : latestUserMessageIndex(messages, latestUserIndex);
+  const entries = messages.map((message, index) => {
+    const current = index === latestUserIndex ||
+      (index === messages.length - 1 && message.content.some((part) => part instanceof vscode.LanguageModelToolResultPart));
+    const target = current ? images : index === previousUserIndex ? previousImages : undefined;
+    return messageToPromptEntry(message, target, options);
+  });
   const transcript = compactPromptEntries(entries, options.maxPromptChars, latestUserIndex)
     .map((entry) => `[${entry.label}]\n${entry.text}`)
     .join('\n\n');
@@ -311,25 +297,25 @@ export function messagesToPrompt(
     'For coding tasks, use the current workspace and its tools only when needed. After making changes, concisely report what changed and how it was validated.',
     options.workspacePath ? `Current workspace folder: ${options.workspacePath}` : '',
     'When the prompt contains [Attached file reference], inspect the supplied path or URI before answering if the file is relevant. When [Selected content] is present, treat it as the user-selected range and do not replace it with a workspace-wide search.',
-    'When [Active editor file] or [Active editor selection] is present, treat it as the current user reference. Do not describe older image attachments as the current reference when this section is available.',
+    '[Active editor file], [Active editor selection] and [Attached image ...] are current-turn references. [Previous turn image ...] is from the prior user turn.',
     '',
     activeEditorReference && !hasExplicitReference ? activeEditorReference : '',
     transcript,
     toolContext,
   ].join('\n');
 
-  if (images.length === 0) {
+  if (!images.blocks.length && !previousImages.blocks.length) {
     return text;
   }
 
   const content: QoderContentBlock[] = [{ type: 'text', text }];
-  images.forEach((image, index) => {
-    content.push({
-      type: 'text',
-      text: `\n\n[Attached image ${index + 1}: ${image.source.media_type}]`,
+  const appendImages = (group: PromptImages, label: string) => {
+    group.blocks.forEach((image, index) => {
+      content.push({ type: 'text', text: `\n\n[${label} ${index + 1}: ${image.source.media_type}]` }, image);
     });
-    content.push(image);
-  });
+  };
+  appendImages(images, 'Attached image');
+  appendImages(previousImages, 'Previous turn image');
 
   return (async function* imagePrompt(): AsyncIterable<QoderUserMessage> {
     yield {

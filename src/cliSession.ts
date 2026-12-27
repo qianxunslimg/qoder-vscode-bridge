@@ -123,6 +123,10 @@ export interface BuildCliArgsOptions {
   readonly capabilities?: CliCapabilities;
 }
 
+function usePartialMessages(requested: boolean | undefined, capabilities: CliCapabilities): boolean {
+  return requested !== false && capabilities.includePartialMessages;
+}
+
 export function buildCliArgs(options: BuildCliArgsOptions): string[] {
   const capabilities = options.capabilities ?? DEFAULT_CLI_CAPABILITIES;
   const modelOptions = options.modelOptions ?? {};
@@ -171,7 +175,7 @@ export function buildCliArgs(options: BuildCliArgsOptions): string[] {
   if (capabilities.outputFormat) {
     args.push('--output-format', 'stream-json');
   }
-  if (options.includePartialMessages !== false && capabilities.includePartialMessages) {
+  if (usePartialMessages(options.includePartialMessages, capabilities)) {
     args.push('--include-partial-messages');
   }
   if (capabilities.tools) {
@@ -334,7 +338,7 @@ export class CliSession {
       const args = buildCliArgs({
         model: this.options.model,
         modelOptions: this.options.modelOptions,
-        includePartialMessages: this.options.includePartialMessages !== false,
+        includePartialMessages: this.options.includePartialMessages,
         mcpConfig,
         serverName: this.serverName,
         capabilities: this.capabilities,
@@ -860,7 +864,7 @@ export class CliSession {
         : undefined;
       const content = Array.isArray(message?.content) ? message.content : [];
       if (content.length > 0) this.touchProgress();
-      if (this.options.includePartialMessages === false) {
+      if (!usePartialMessages(this.options.includePartialMessages, this.capabilities)) {
         for (const rawBlock of content) {
           if (!rawBlock || typeof rawBlock !== 'object') continue;
           const block = rawBlock as Record<string, unknown>;
