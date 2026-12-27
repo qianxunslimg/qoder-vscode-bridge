@@ -39,9 +39,24 @@ class MarkdownString {
 }
 
 class EventEmitter {
-  event = () => ({ dispose() {} });
-  fire() {}
-  dispose() {}
+  constructor() {
+    this.listeners = new Set();
+  }
+
+  get event() {
+    return (listener) => {
+      this.listeners.add(listener);
+      return { dispose: () => this.listeners.delete(listener) };
+    };
+  }
+
+  fire(value) {
+    for (const listener of [...this.listeners]) listener(value);
+  }
+
+  dispose() {
+    this.listeners.clear();
+  }
 }
 
 module.exports = {
@@ -54,6 +69,13 @@ module.exports = {
   EventEmitter,
   ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
   LanguageModelChatMessageRole: { User: 1, Assistant: 2 },
+  StatusBarAlignment: { Left: 1, Right: 2 },
+  window: {},
+  commands: {
+    executeCommand() {
+      return Promise.resolve();
+    },
+  },
   workspace: {
     isTrusted: true,
     workspaceFolders: [{ uri: { fsPath: process.cwd() } }],
@@ -62,12 +84,27 @@ module.exports = {
         get(_key, defaultValue) {
           return defaultValue;
         },
+        async update() {},
       };
+    },
+    onDidChangeWorkspaceFolders() {
+      return { dispose() {} };
     },
   },
   lm: {
     registerTool() {
       return { dispose() {} };
     },
+    registerLanguageModelChatProvider() {
+      return { dispose() {} };
+    },
   },
 };
+
+let LanguageModelThinkingPartCtor;
+Object.defineProperty(module.exports, 'LanguageModelThinkingPart', {
+  configurable: true,
+  enumerable: true,
+  get() { return LanguageModelThinkingPartCtor; },
+  set(value) { LanguageModelThinkingPartCtor = value; },
+});

@@ -1,7 +1,8 @@
 import * as path from 'node:path';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
-import { QODER_READ_FILE_TOOL_NAME } from './nativeToolLoop.js';
+
+export const QODER_READ_FILE_TOOL_NAME = 'qoder_read_file';
 
 const DEFAULT_LINE_LIMIT = 200;
 const MAX_LINE_LIMIT = 2_000;

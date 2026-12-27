@@ -1,25 +1,23 @@
 # Qoder VS Code Bridge
 
-An unofficial companion extension that connects Qoder Team / business accounts to VS Code's native Chat. Install the extension, choose a Qoder model in the model picker, and start chatting.
+An unofficial companion extension that connects Qoder Team / business accounts to VS Code's native Chat. It drives the local `qodercli` (`-p --input-format stream-json --output-format stream-json`) and a zero-dependency loopback HTTP MCP server to expose Qoder models and VS Code's native tool loop through a `LanguageModelChatProvider`, without bundling the Agent SDK or `node_modules`.
 
 [中文](README.md) · [Releases](https://github.com/qianxunslimg/qoder-vscode-bridge/releases)
 
 > This is a community-maintained independent extension, not an official Qoder product, and it is not affiliated with the Qoder team. International Qoder Team currently has no primary official VS Code native chat plugin; this project fills that gap.
 
-## Project Status & Alternatives
+## Architecture and positioning
 
-This extension remains usable, and forks/PRs are welcome; it is now in low-frequency maintenance mode. Here is an honest summary of why, and what to try instead:
+- **Native VS Code Chat**: registers a `LanguageModelChatProvider` for `vendor: qoder`, keeping the model picker, native tool approval, image paste, checkpoints, and inline edit.
+- **Local `qodercli`**: the extension spawns `qodercli` directly, runs each session in an isolated temp working directory, and passes the real workspace path as prompt context. The model catalog comes from `qodercli --list-models`; login status comes from `qodercli status -o json`.
+- **Loopback HTTP MCP server**: listens only on `127.0.0.1` with a random port and a random Bearer token verified in constant time; VS Code host tools suspend on `tools/call` until the host returns a result, then continue the same CLI session.
+- **No built-in tool leaks**: every request uses `--tools "" --strict-mcp-config`; only host-provided tools are exposed over MCP, capped by `qoderBridge.maxNativeTools`. Without host tools there is no MCP server and no built-in tool can run.
+- **Universal lightweight VSIX**: esbuild bundles a single CJS `out/extension.js` with no runtime npm dependencies, no `node_modules`, and no platform lock; works on Linux / macOS / Windows across architectures.
 
-- **Why development is slowing down**: maintaining a dual-layer bridge between the Qoder Agent SDK's internal loop and VS Code's Language Model Provider API is fragile. It flattens conversation history and tool semantics, runs into host tool-count caps, and ships a ~78MB single-platform worker runtime. Piling on more features now costs more maintenance than it returns.
-- **If you need native VS Code Chat**: this bridge remains useful when you specifically need VS Code native Copilot Chat's model picker, native image paste, checkpoints, or inline edit.
-- **ACP Client alternatives**: for a loop closer to the native Qoder CLI Agent, you can compare ACP clients:
-  - [formulahendry/vscode-acp](https://github.com/formulahendry/vscode-acp) · [Marketplace: ACP Client](https://marketplace.visualstudio.com/items?itemName=formulahendry.acp-client) (includes a Qoder CLI preset; `0.2.0` does not yet support image attachments)
-  - [solutionsunity/acp-patchbay](https://github.com/solutionsunity/acp-patchbay) (full-featured, supports image attachments, diff preview, and a built-in editor MCP server; add Qoder CLI as a custom agent)
-  - ACP clients are still evolving and may still have rough edges or compatibility quirks in practice. Quick config reference:
-    ```sh
-    QODER_PERSONAL_ACCESS_TOKEN='your PAT' npx --yes @qoder-ai/qodercli@latest --acp
-    ```
-- **Saving main-model quota**: the author also maintains [ligong-qoder-mcp](https://github.com/qianxunslimg/ligong-qoder-mcp), which orchestrates an Architect plus parallel local `qodercli` (and pluggable `codex`) workers to save main-model quota.
+### Related options
+
+- **ACP clients**: for a loop closer to the native Qoder CLI Agent, compare [formulahendry/vscode-acp](https://github.com/formulahendry/vscode-acp) / [solutionsunity/acp-patchbay](https://github.com/solutionsunity/acp-patchbay). ACP clients need extra extensions and configuration and are still evolving; this extension integrates directly with VS Code's native Chat provider.
+- **Saving main-model quota**: the author also maintains [ligong-qoder-mcp](https://github.com/qianxunslimg/ligong-qoder-mcp), which orchestrates an Architect plus parallel local `qodercli` (and pluggable `codex`) workers.
 
 <table>
   <tr>
@@ -32,118 +30,93 @@ This extension remains usable, and forks/PRs are welcome; it is now in low-frequ
   </tr>
 </table>
 
-## Positioning and related projects
-
-- **Qoder Team / business accounts**: for users on Qoder Team or business accounts who want Qoder models in VS Code's native Chat. It does not provide account provisioning, token issuance, or an enterprise proxy.
-- **Standalone Qoder IDE**: the official standalone IDE is a full client; this extension does not provide an IDE or replace official clients. Prefer official products when they already work for you.
-- **JetBrains plugin**: the official JetBrains plugin targets JetBrains IDEs; this extension only integrates with VS Code's Language Model Chat Provider and native tool loop.
-- **`qoder --acp` + ACP Client**: a general way to bridge Qoder CLI/ACP into editors through the Agent Client Protocol, usually requiring an extra ACP extension and CLI configuration. This extension registers a VS Code Chat provider through the Qoder Agent SDK directly, with no CLI to launch or ACP extension to install. Prefer the ACP Client above when you want a loop closer to the native Qoder CLI Agent.
-
 ## Installation
 
-Requires VS Code `1.106.0` or later. Building/packaging from source requires Node.js 22 or later and npm (the packaging toolchain relies on Node 22's `require(esm)` support); installing the `.vsix` does not require a separate Node.js installation.
+Requirements:
 
-1. Download a `.vsix` from [Releases](https://github.com/qianxunslimg/qoder-vscode-bridge/releases).
-2. Run `Extensions: Install from VSIX...` in VS Code.
+- VS Code `1.106.0` or later.
+- An executable `qodercli` on this machine, version `1.1.109` or later. The extension probes `--version` / `--help` and trims arguments to the flags the CLI supports.
+- `qodercli` is logged in (`qodercli login`), or an optional Personal Access Token is provided. The extension does not download or install `qodercli`.
+
+Steps:
+
+1. Install and log in: `qodercli login`, or provide `QODER_PERSONAL_ACCESS_TOKEN`.
+2. Download a `.vsix` from [Releases](https://github.com/qianxunslimg/qoder-vscode-bridge/releases) and run `Extensions: Install from VSIX...`.
 3. Run `Developer: Reload Window`.
+4. Open Chat and pick a model under `Qoder` (for example `Fast`).
 
-### Platform-specific VSIX packaging
+If `qodercli` is not on `PATH`, set `qoderBridge.cliPath` or `QODER_CLI_PATH`. `~` expansion is supported.
 
-The Qoder Agent SDK's bundled worker runtime (`node_modules/@qoder-ai/qoder-agent-sdk/dist/_worker/runtime-info.json`) is platform-specific; in a Linux install the dependency currently ships a `linux-x64` runtime, so check the `target` recorded in your host's `runtime-info.json`. The packaging script reads that metadata:
+### Remote development (WSL / SSH / Dev Containers)
 
-- `npm run package` by default creates a VSIX without a platform suffix in its filename, but the bundled worker still matches the host where dependencies were installed; installing it on another platform may fail to start.
-- To declare a platform explicitly, use `npm run package -- --target linux-x64` or `VSIX_TARGET=linux-x64 npm run package`. The explicit target must match the bundled worker runtime `target`, or packaging fails loudly instead of silently shipping `linux-x64` binaries in a macOS/Windows/arm64 VSIX.
-- For macOS, Windows, or arm64 releases, run `npm install` on the matching platform/environment and package there.
-- The VSIX published in GitHub Releases is built on Linux x64 CI and bundles the `linux-x64` worker runtime; macOS, Windows, or arm64 users should build on their target platform.
+The extension runs in the remote extension host (`extensionKind: workspace`). Install `qodercli` **inside the remote host / WSL environment** and make sure it is on that environment's `PATH`, with login state in that environment; a local Windows/macOS `qodercli` is not called by the remote extension host. You can set `qoderBridge.cliPath` to an absolute path in the remote environment.
 
-To package from source:
+## Authentication
 
-```sh
-npm install
-npm run package
-```
+- **Local login (recommended)**: reuse the state from `qodercli login`. Before each request the extension runs `qodercli status -o json` and checks `logged_in`.
+- **Optional Personal Access Token**: run `Qoder: Set Personal Access Token` to store it in VS Code SecretStorage, or set the `QODER_PERSONAL_ACCESS_TOKEN` environment variable. When a PAT exists, the extension injects it into the child environment and skips the local login preflight; a PAT is not required.
+- PATs and the random MCP token are never written to logs, error messages, or model prompts. Run `Qoder: Clear Personal Access Token` to remove it.
 
-## Authentication and first run
+## Control Center and settings
 
-Authentication is currently PAT-only: run `Qoder: Set Personal Access Token` to store the token in VS Code SecretStorage; when no stored token is present, it falls back to the `QODER_PERSONAL_ACCESS_TOKEN` environment variable (also used by development scripts and smoke tests). Account passwords and OAuth login are not supported:
+Run `Qoder: Open Control Center` for a QuickPick menu: view login/CLI status, refresh the model catalog, set/clear the PAT, configure per-model reasoning effort and context window, open settings, or show logs.
 
-1. Run `Qoder: Set Personal Access Token`. The token is stored in VS Code SecretStorage.
-2. Open Chat and choose a model under `Qoder`.
-3. Run `Qoder: Refresh Model Catalog` when the model list is stale.
-4. Run `Qoder: Open Control Center` to inspect usage and model capabilities.
-
-There is no need to type `@qoder`. Run `Qoder: Clear Personal Access Token` to remove the token.
-
-## What it supports
-
-- VS Code's native Chat and model picker.
-- Account-backed model discovery with per-model context and reasoning settings.
-- File, selection, pasted-text, and image references.
-- VS Code host tools such as Bash, Read, and Edit, with results returned to the same session.
-- Account usage, plan, and expiry information when returned by the service.
-- Used / total credits in the status bar; click to open the control center.
-
-## Control Center and host tools
-
-Runtime settings are available in VS Code's Qoder Bridge settings. Context and reasoning controls on model cards are stored by model ID, so switching projects or conversations does not reset them.
-
-VS Code Chat controls approval for host tools; the extension has no second permission setting. When Chat supplies no host tools, the request is text-only and cannot invoke SDK built-in tools.
-
-### Tool limits and warnings
-
-- The host tools available to a request are supplied by the VS Code Language Model API (`vscode.lm` / Chat); the extension does not bypass host limits or invoke SDK built-in tools.
-- The extension caps the tool list with `qoderBridge.maxNativeTools` (default `91`, range `8`–`128`) and prioritizes `run_in_terminal`, `get_terminal_output`, and core coding tools. When the VS Code LM API supplies more host tools than the limit, the extension shows one VS Code warning for that limit (reporting the host tool count, the limit, and the number exposed) and logs a `native_tools_truncated` debug event; the same limit is not warned repeatedly. Check Output → Qoder Bridge to confirm the session's actual tool count.
-- If a host tool does not return within `qoderBridge.nativeToolResultTimeoutMs`, VS Code shows a warning but the tool is not killed automatically; verify its status before retrying.
-- If VS Code or Chat does not supply expected tools, check Chat/Agent mode and other installed extensions; that list comes from the host LM API, not an internal extension toolset.
-
-## Settings
-
-Search for `Qoder Bridge` in VS Code Settings or edit user settings directly.
+Per-model overrides live in user setting `qoderBridge.modelOverrides` keyed by model ID (`reasoningEffort`, `contextWindow` in `1024`–`10000000`). Host tool approval remains under VS Code Chat; the extension adds no second permission system. The status bar shows locally accumulated credits; click it to open the Control Center.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `qoderBridge.modelOverrides` | `{}` | Per-model context and reasoning overrides. |
-| `qoderBridge.maxTurns` | `100` | Maximum Agent-loop turns for one request. |
-| `qoderBridge.includePartialMessages` | `true` | Stream text deltas when available. |
-| `qoderBridge.showActivity` | `true` | Show tool, task, retry, and completion summaries. |
-| `qoderBridge.nativeToolLoop` | `true` | Use VS Code's native tool loop. |
-| `qoderBridge.nativeToolResultTimeoutMs` | `300000` | Maximum wait for a host-tool result, in milliseconds. Range `5000`-`1800000`. |
-| `qoderBridge.sdkIdleTimeoutMs` | `300000` | Maximum wait without meaningful model progress, in milliseconds; does not limit running host tools. |
-| `qoderBridge.debugLogging` | `true` | Log loop metadata to Output → Qoder Bridge without prompts, file contents, or tokens. |
-| `qoderBridge.maxNativeTools` | `91` | Maximum host tools exposed to one request; extras are trimmed with a one-time warning per limit while keeping terminal and core tools. Range `8`-`128`. |
-| `qoderBridge.maxInlineReferenceChars` | `24000` | Maximum selected or pasted characters copied into the prompt. |
+| `qoderBridge.cliPath` | `""` | Path to the `qodercli` executable; empty uses `QODER_CLI_PATH` or `PATH`. |
+| `qoderBridge.modelOverrides` | `{}` | Per-model `reasoningEffort` / `contextWindow` overrides. |
+| `qoderBridge.includePartialMessages` | `true` | Stream text and thinking deltas (thinking is shown when the host supports it). |
+| `qoderBridge.nativeToolLoop` | `true` | Expose host tools over loopback MCP and continue the same CLI session; disabled requests are text-only with no host tools. |
+| `qoderBridge.nativeToolResultTimeoutMs` | `300000` | Maximum wait for a host-tool result in ms, range `5000`-`1800000`; timeout cancels the request with a warning. |
+| `qoderBridge.sdkIdleTimeoutMs` | `300000` | Idle timeout for `qodercli` progress in ms, range `30000`-`1800000`; paused while waiting on a host tool. |
+| `qoderBridge.debugLogging` | `true` | Write metadata events to Output → Qoder Bridge; prompts, file contents, paths, tokens, and MCP tokens are omitted. |
+| `qoderBridge.maxNativeTools` | `91` | Maximum host tools exposed to one request, range `8`-`128`; terminal and core tools win, and truncation warns once per limit. |
+| `qoderBridge.maxInlineReferenceChars` | `24000` | Maximum characters copied into the prompt for selections/pasted text, range `0`-`100000`. |
 
-## Files and images
+### Files, images, and tools
 
-- Selected text and pasted text are sent as bounded context.
-- Whole files are normally read on demand by VS Code's `read_file` tool.
-- Images require a vision-capable model in the account catalog.
-- The `qoder_read_file` fallback only reads UTF-8 files inside the current workspace.
+- Selections and pasted text are sent as bounded context; whole files rely on on-demand host tools, plus a read-only workspace `qoder_read_file` fallback.
+- Images are sent as base64 content blocks to `qodercli` (use a vision-capable model such as `-m Fast`); the legacy CLI `ImageUnderstand` tool is disabled via `--disallowed-tools`.
+- Host tools come from the VS Code LM API; the extension exposes them with MCP `alwaysAllow` / `toolOverrides` and resumes the same session after the host's native tool loop returns a result. Expired sessions fall back to a reconstructed text transcript without replaying side-effectful tool calls.
+- Cancellation sends SIGTERM (the CLI receives MCP `notifications/cancelled`), then SIGKILLs the process group after a grace period, and closes the loopback server and temp working directory.
+
+### Usage note
+
+Credits shown in the status bar and Control Center come from each `qodercli` `result` event's `result.total_credits` and are a **local session telemetry sum**, not an organization-wide quota/billing view. Full organization quota requires a Qoder service quota endpoint; this extension does not scrape or fabricate one. The local sum can be reset from the Control Center.
 
 ## Troubleshooting
 
-- **Empty model catalog:** configure the PAT, then run `Qoder: Refresh Model Catalog`.
-- **Missing images or references:** use a vision-capable model; whole-file references depend on VS Code's `read_file` tool, and the fallback cannot read outside the workspace.
-- **Trimmed or missing tools:** host tools come from the VS Code LM API and are capped by `qoderBridge.maxNativeTools` with a one-time warning when exceeded; raise the limit or check whether Chat/other extensions provide the tools.
-- **Long-running tools:** increase `qoderBridge.nativeToolResultTimeoutMs` for slow host tools, or adjust `qoderBridge.sdkIdleTimeoutMs` for a silent model stream. Enable debug logging to inspect the wait boundary.
-- **`session expired`:** wait for or cancel the running host tool, then use Chat's retry action.
-- **Cross-platform VSIX builds:** see “Platform-specific VSIX packaging”; reinstall dependencies on the target platform and use a matching `--target` / `VSIX_TARGET`.
+- **Missing or outdated `qodercli`**: install `1.1.109+` and ensure it is on `PATH`, or set `qoderBridge.cliPath` / `QODER_CLI_PATH`; check `qodercli --version` and `qodercli status`.
+- **Not logged in**: run `qodercli login` in the same environment as the extension, or set a PAT. Logs explain preflight failures without including tokens.
+- **Empty/offline model catalog**: the extension falls back to the built-in `Auto` / `Ultimate` / `Fast` / `Efficient` list; run `Qoder: Refresh Model Catalog` to probe again (cached by CLI path, version, and auth identity).
+- **Trimmed or timed-out tools**: host tools above `qoderBridge.maxNativeTools` are truncated with a one-time warning; raise `qoderBridge.nativeToolResultTimeoutMs` for slow tools or adjust `qoderBridge.sdkIdleTimeoutMs` for silent streams. Confirm a running tool's state before retrying.
+- **Unavailable over WSL/SSH**: verify `qodercli` is installed and logged in on the remote host, not only locally.
+- **VSIX packaging**: `npm run package` creates a universal VSIX (`--target` / `VSIX_TARGET` are rejected); the script rejects `node_modules`, `.playwright-mcp`, `docs`, `README.en.md`, source maps, and other unwanted entries, and enforces size and required entries (`extension/out/extension.js`, `extension/readme.md`, `extension/media/**`).
 
-## Development
+## Development and verification
 
-Requires Node.js 22 or later (`require(esm)`).
+Building and packaging from source requires Node.js 22 or later and npm; installing the `.vsix` does not require a separate Node.js.
 
 ```sh
 npm install
+npm run check
 npm test
 npm run package
 ```
 
-Press `F5` to start an Extension Development Host. Real-account smoke tests read the PAT from the environment, for example:
+`npm test` covers protocol arguments, loopback MCP auth/cancellation/suspended calls, child-process cancellation and cleanup, model catalog, Control Center, status bar, packaging hygiene, and esbuild single-file size. Tests use a deterministic fake `qodercli` executable and a real local loopback HTTP server. The real-account smoke test (uses a small amount of quota) uses local login or a PAT:
 
 ```sh
-QODER_PERSONAL_ACCESS_TOKEN='your PAT' npm run catalog:smoke
+npm run smoke
+# or specify CLI / PAT
+QODER_CLI_PATH=/path/to/qodercli QODER_PERSONAL_ACCESS_TOKEN='your PAT' npm run smoke
 ```
+
+`smoke` drives the real `CliSession` + `LoopbackMcpServer` with `-m Fast`: text reply, `bridge_ping` MCP round trip, `--tools ""` with only `bridge_ping` exposed, and process cleanup with no leftover `qodercli`.
+
+Press `F5` to start an Extension Development Host.
 
 ## License
 

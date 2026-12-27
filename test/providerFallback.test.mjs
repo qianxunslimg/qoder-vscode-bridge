@@ -1,636 +1,614 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { rmSync } from 'node:fs';
+import { createFakeQoderCli } from './helpers/fakeQoderCli.mjs';
 
 import '../scripts/vscode-mock-require.cjs';
 
 const require = createRequire(import.meta.url);
-const Module = require('node:module');
 const vscode = require('vscode');
-let languageModelThinkingPart;
-Object.defineProperty(vscode, 'LanguageModelThinkingPart', {
-  configurable: true,
-  enumerable: true,
-  get() { return languageModelThinkingPart; },
-  set(value) { languageModelThinkingPart = value; },
-});
-const sdk = require('@qoder-ai/qoder-agent-sdk');
-const originalLoad = Module._load;
-let makeQuery;
-
-Module._load = function loadWithFakeQuery(request, parent, isMain) {
-  if (request === '@qoder-ai/qoder-agent-sdk') {
-    return { ...sdk, query: (...args) => makeQuery(...args) };
-  }
-  return originalLoad.call(this, request, parent, isMain);
-};
-const { QoderModelProvider } = await import('../out/provider.js');
-const { NativeQoderSession } = await import('../out/nativeToolLoop.js');
-Module._load = originalLoad;
+const {
+  QoderModelProvider,
+  cancellationError,
+  createLanguageModelThinkingPart,
+  isNativeToolCallId,
+  latestNativeToolResult,
+  latestNativeToolResults,
+  reportThinkingDelta,
+  supportsLanguageModelThinkingPart,
+  thinkingDelta,
+} = await import('../out/provider.js');
+const { DEFAULT_CLI_CAPABILITIES } = await import('../out/qoderCli.js');
 
 const model = {
-  id: 'ultimate',
-  name: 'Ultimate',
+  id: 'Fast',
+  name: 'Fast',
+  family: 'qoder',
+  version: '1.0.0',
   maxInputTokens: 100_000,
   maxOutputTokens: 8_000,
   isBYOK: true,
   isUserSelectable: true,
-  capabilities: { toolCalling: true },
+  capabilities: { toolCalling: true, imageInput: true },
 };
 
-const messages = [{
+const userMessages = (text) => [{
   role: vscode.LanguageModelChatMessageRole.User,
-  content: [new vscode.LanguageModelTextPart('Explain this.')],
+  content: [new vscode.LanguageModelTextPart(text)],
 }];
 
-const token = {
+const activeToken = {
   isCancellationRequested: false,
   onCancellationRequested() {
     return { dispose() {} };
   },
 };
 
-function request(provider, output, requestToken = token) {
-  return provider.provideLanguageModelChatResponse(
-    model,
-    messages,
-    { tools: [] },
-    { report(part) { output.push(part); } },
-    requestToken,
-  );
-}
-
-async function raceWithTimeout(promise, timeoutMs) {
-  let timeout;
-  try {
-    return await Promise.race([
-      promise.then(() => 'completed', (error) => error),
-      new Promise((resolve) => {
-        timeout = setTimeout(() => resolve('timed out'), timeoutMs);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-test('text-only fallback completes when the SDK emits a result but leaves its stream open', async () => {
-  let nextCalls = 0;
-  let closeCalls = 0;
-  const query = {
-    [Symbol.asyncIterator]() { return this; },
-    async next() {
-      nextCalls += 1;
-      if (nextCalls === 1) {
-        return {
-          done: false,
-          value: { type: 'result', subtype: 'success', result: 'finished', errors: [] },
-        };
-      }
-      return new Promise(() => {});
+function fakeClient(cliPath, overrides = {}) {
+  const calls = { status: 0, probe: 0, listModels: 0, clearCache: 0 };
+  return {
+    calls,
+    resolveCliPath: overrides.resolveCliPath ?? (() => cliPath),
+    async status(options) {
+      calls.status += 1;
+      if (overrides.status) return overrides.status(options);
+      return { loggedIn: true, version: '1.1.109', authSource: 'local' };
     },
-    async close() { closeCalls += 1; },
-    async interrupt() {},
-  };
-  makeQuery = () => query;
-  const provider = new QoderModelProvider({ async get() { return 'fake-token'; } });
-  const output = [];
-
-  const outcome = await raceWithTimeout(request(provider, output), 100);
-
-  assert.equal(outcome, 'completed');
-  assert.equal(nextCalls, 1);
-  assert.equal(closeCalls, 1);
-  assert.ok(output.some((part) => part.value === 'finished'));
-  provider.dispose();
-});
-
-test('routes privacy-filtered lifecycle diagnostics to the extension log writer', async () => {
-  makeQuery = () => ({
-    async *[Symbol.asyncIterator]() {
-      yield { type: 'result', subtype: 'success', result: 'finished', errors: [] };
-    },
-    async close() {},
-  });
-  const logs = [];
-  const provider = new QoderModelProvider({ async get() { return 'fixture-secret'; } }, (line) => logs.push(line));
-  try {
-    await request(provider, []);
-    assert.ok(logs.some((line) => line.includes('request_started')));
-    assert.ok(logs.every((line) => !line.includes('fixture-secret') && !line.includes('Explain this.')));
-  } finally { provider.dispose(); }
-});
-
-test('text-only fallback does not wait forever when SDK close never settles', async () => {
-  let closeCalls = 0;
-  let nextCalls = 0;
-  const query = {
-    [Symbol.asyncIterator]() { return this; },
-    async next() {
-      nextCalls += 1;
-      if (nextCalls > 1) {
-        return { done: true };
-      }
+    async probe(options) {
+      calls.probe += 1;
+      if (overrides.probe) return overrides.probe(options);
       return {
-        done: false,
-        value: { type: 'result', subtype: 'success', result: 'finished', errors: [] },
+        cliPath,
+        version: '1.1.109',
+        helpAvailable: true,
+        capabilities: DEFAULT_CLI_CAPABILITIES,
       };
     },
-    async close() {
-      closeCalls += 1;
-      return new Promise(() => {});
+    async listModels(options) {
+      calls.listModels += 1;
+      if (overrides.listModels) return overrides.listModels(options);
+      return ['Auto', 'Fast', 'GLM-5.4'];
     },
-    async interrupt() {},
-  };
-  makeQuery = () => query;
-  const provider = new QoderModelProvider({ async get() { return 'fake-token'; } });
-  const output = [];
-
-  const outcome = await raceWithTimeout(request(provider, output), 4_500);
-
-  assert.equal(outcome, 'completed');
-  assert.equal(closeCalls, 1);
-  assert.ok(output.some((part) => part.value === 'finished'));
-  provider.dispose();
-});
-
-test('text-only fallback cancellation exits a stalled SDK read promptly', async () => {
-  let closeCalls = 0;
-  let cancelListener;
-  const cancellingToken = {
-    isCancellationRequested: false,
-    onCancellationRequested(listener) {
-      cancelListener = listener;
-      return { dispose() {} };
+    clearCache() {
+      calls.clearCache += 1;
     },
   };
-  makeQuery = () => ({
-    [Symbol.asyncIterator]() { return this; },
-    next() { return new Promise(() => {}); },
-    async close() { closeCalls += 1; },
-  });
-  const provider = new QoderModelProvider({ async get() { return 'fake-token'; } });
-  const output = [];
-  const pending = request(provider, output, cancellingToken);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(typeof cancelListener, 'function');
+}
 
-  cancellingToken.isCancellationRequested = true;
-  cancelListener();
-  const outcome = await raceWithTimeout(pending, 100);
-
-  assert.ok(outcome instanceof Error, String(outcome));
-  assert.equal(closeCalls, 1);
-  provider.dispose();
-});
-
-test('disposing the provider aborts active text-only SDK requests', async () => {
-  let abortController;
-  let closeCalls = 0;
-  makeQuery = ({ options }) => {
-    abortController = options.abortController;
-    return {
-      [Symbol.asyncIterator]() { return this; },
-      next() { return new Promise(() => {}); },
-      async close() { closeCalls += 1; },
-    };
-  };
-  const provider = new QoderModelProvider({ async get() { return 'fake-token'; } });
-  const pending = request(provider, []);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(abortController);
-  assert.equal(abortController.signal.aborted, false);
-
-  provider.dispose();
-  const outcome = await raceWithTimeout(pending, 100);
-
-  assert.equal(abortController.signal.aborted, true);
-  assert.ok(outcome instanceof Error, String(outcome));
-  assert.equal(closeCalls, 1);
-});
-
-test('warns once per threshold when host tools exceed maxNativeTools', async () => {
+function withConfig(overrides, fn) {
   const original = vscode.workspace.getConfiguration;
-  const tools = Array.from({ length: 9 }, (_, index) => ({
-    name: `host_tool_${index}`,
-    description: `Host tool ${index}.`,
-    inputSchema: { type: 'object' },
-  }));
-  let queryOptions;
-  makeQuery = ({ options }) => {
-    queryOptions = options;
-    return {
-      async *[Symbol.asyncIterator]() {
-        yield { type: 'result', subtype: 'success', result: 'Done.', errors: [] };
-      },
-      async close() {},
-    };
-  };
   vscode.workspace.getConfiguration = () => ({
     get(key, fallback) {
-      return key === 'maxNativeTools' ? 8 : fallback;
+      return Object.prototype.hasOwnProperty.call(overrides, key) ? overrides[key] : fallback;
     },
+    async update() {},
   });
-  const logs = [];
-  const provider = new QoderModelProvider(
-    { async get() { return 'fixture-token'; } },
-    (line) => logs.push(line),
-  );
-  const output = [];
-  try {
-    await provider.provideLanguageModelChatResponse(
-      model,
-      messages,
-      { tools },
-      { report(part) { output.push(part); } },
-      token,
-    );
-    await provider.provideLanguageModelChatResponse(
-      model,
-      messages,
-      { tools },
-      { report(part) { output.push(part); } },
-      token,
-    );
-    assert.equal(queryOptions.tools.length, 8);
-    const warnings = logs.filter((line) => line.includes('native_tools_truncated'));
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /"toolCount":9/);
-    assert.match(warnings[0], /"selectedCount":8/);
-    assert.match(warnings[0], /"maxNativeTools":8/);
-  } finally {
+  const restore = () => {
     vscode.workspace.getConfiguration = original;
-    provider.dispose();
-  }
-});
-
-test('native session isolates its MCP tools from local Qoder settings', async () => {
-  let queryOptions;
-  makeQuery = ({ options }) => {
-    queryOptions = options;
-    return {
-      [Symbol.asyncIterator]() { return this; },
-      async next() { return { done: true }; },
-      async close() {},
-    };
   };
-  const session = new NativeQoderSession({
-    pat: 'fake-token',
-    cwd: process.cwd(),
-    model: 'ultimate',
-    maxTurns: 3,
-    prompt: 'hello',
-    nativeTools: [],
-  });
+  try {
+    const result = fn();
+    if (result && typeof result.then === 'function') {
+      return result.finally(restore);
+    }
+    restore();
+    return result;
+  } catch (error) {
+    restore();
+    throw error;
+  }
+}
 
-  assert.deepEqual(queryOptions.tools, []);
-  assert.deepEqual(queryOptions.settingSources, []);
-  assert.equal(queryOptions.strictMcpConfig, true);
-  assert.deepEqual(queryOptions.allowedMcpServerNames, ['qoder-vscode-bridge']);
-  assert.deepEqual(Object.keys(queryOptions.mcpServers), ['qoder-vscode-bridge']);
-  await session.close();
-});
+function withEnv(overrides, fn) {
+  const previous = {};
+  for (const key of Object.keys(overrides)) previous[key] = process.env[key];
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  const restore = () => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  try {
+    const result = fn();
+    if (result && typeof result.then === 'function') return result.finally(restore);
+    restore();
+    return result;
+  } catch (error) {
+    restore();
+    throw error;
+  }
+}
 
-test('a rebuilt native Todo session ends with its SDK answer instead of an extra tool callback', async () => {
-  const todoList = [{ id: 1, title: 'Read the package manifest', status: 'completed' }];
-  const todoCall = new vscode.LanguageModelToolCallPart('qoder-native-todo', 'manage_todo_list', { todoList });
-  const readCall = new vscode.LanguageModelToolCallPart('qoder-native-read', 'read_file', { filePath: 'README.md' });
+async function waitFor(predicate, timeoutMs = 3000) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('Timed out waiting for condition');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function response(provider, messages, options = {}, token = activeToken, selectedModel = model) {
+  const output = [];
+  const promise = provider.provideLanguageModelChatResponse(
+    selectedModel,
+    messages,
+    options,
+    { report(part) { output.push(part); } },
+    token,
+  );
+  return { promise, output };
+}
+
+test('native tool result helpers only read the newest user tool result and preserve images', () => {
+  assert.equal(isNativeToolCallId('qoder-native-abc'), true);
+  assert.equal(isNativeToolCallId('other'), false);
+  const oldCall = new vscode.LanguageModelToolCallPart('qoder-native-old', 'old', {});
+  const firstCall = new vscode.LanguageModelToolCallPart('qoder-native-first', 'first', {});
+  const secondCall = new vscode.LanguageModelToolCallPart('qoder-native-second', 'second', {});
   const messages = [
-    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Read and summarize the plugin.')] },
-    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [todoCall] },
-    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(todoCall.callId,
-      [new vscode.LanguageModelTextPart('Successfully wrote todo list')])] },
-    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [readCall] },
-    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(readCall.callId,
-      [new vscode.LanguageModelTextPart('Plugin documentation')])] },
-  ];
-  makeQuery = () => ({
-    async *[Symbol.asyncIterator]() {
-      yield { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'All requested work is complete.' } } };
-      yield { type: 'result', subtype: 'success', result: 'All requested work is complete.', errors: [] };
+    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('turn')] },
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [oldCall] },
+    {
+      role: vscode.LanguageModelChatMessageRole.User,
+      content: [
+        new vscode.LanguageModelToolResultPart(firstCall.callId, [new vscode.LanguageModelTextPart('first-result')]),
+        new vscode.LanguageModelToolResultPart('not-native', [new vscode.LanguageModelTextPart('ignore')]),
+        new vscode.LanguageModelToolResultPart(secondCall.callId, [new vscode.LanguageModelTextPart('duplicate')]),
+        new vscode.LanguageModelToolResultPart(secondCall.callId, [
+          new vscode.LanguageModelTextPart('second-result'),
+          new vscode.LanguageModelDataPart(new Uint8Array([1, 2, 3]), 'image/png'),
+        ]),
+      ],
     },
-    async close() {},
-  });
-  const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
-  const output = [];
-  try {
-    await provider.provideLanguageModelChatResponse(model, messages, {
-      tools: [{ name: 'manage_todo_list', description: 'Manage the todo list.', inputSchema: { type: 'object' } }],
-    }, { report(part) { output.push(part); } }, token);
-    assert.deepEqual(output.map((part) => part.value), ['All requested work is complete.']);
-    assert.ok(output.every((part) => part instanceof vscode.LanguageModelTextPart));
-    assert.equal(provider.nativeSessions.size, 0);
-  } finally { provider.dispose(); }
-});
-
-test('rebuilds a lost native session with the late tool result and the current user image', async () => {
-  const callId = 'qoder-native-expired';
-  const requestMessages = [
-    { role: vscode.LanguageModelChatMessageRole.User, content: [
-      new vscode.LanguageModelTextPart('Analyze the image and the command result.'),
-      new vscode.LanguageModelDataPart(new Uint8Array([1, 2, 3]), 'image/png'),
-    ] },
-    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [
-      new vscode.LanguageModelToolCallPart(callId, 'run_in_terminal', { command: 'printf fixture' }),
-    ] },
-    { role: vscode.LanguageModelChatMessageRole.User, content: [
-      new vscode.LanguageModelToolResultPart(callId, [new vscode.LanguageModelTextPart('LATE_RESULT_FIXTURE')]),
-    ] },
   ];
-  let capturedPrompt;
-  makeQuery = ({ prompt }) => {
-    capturedPrompt = prompt;
-    return {
-      async *[Symbol.asyncIterator]() {
-        yield { type: 'result', subtype: 'success', result: 'Recovered.', errors: [] };
-      },
-      async close() {},
-    };
-  };
-  const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
-  const output = [];
-  try {
-    await provider.provideLanguageModelChatResponse(
-      { ...model, capabilities: { toolCalling: true, imageInput: true } }, requestMessages,
-      { tools: [{ name: 'run_in_terminal', description: 'Run commands.', inputSchema: { type: 'object' } }] },
-      { report(part) { output.push(part); } }, token,
-    );
-    const sent = [];
-    for await (const part of capturedPrompt) sent.push(part);
-    const content = sent[0].message.content;
-    assert.match(content.find((part) => part.type === 'text').text, /LATE_RESULT_FIXTURE/);
-    assert.equal(content.find((part) => part.type === 'image').source.data, Buffer.from([1, 2, 3]).toString('base64'));
-    assert.equal(output.map((part) => part.value).join(''), 'Recovered.');
-  } finally { provider.dispose(); }
+  const results = latestNativeToolResults(messages);
+  assert.equal(results.length, 2);
+  assert.equal(results[0].callId, secondCall.callId);
+  assert.equal(results[0].text, 'second-result');
+  assert.deepEqual(results[0].content, [
+    { type: 'text', text: 'second-result' },
+    { type: 'image', mimeType: 'image/png', data: Buffer.from([1, 2, 3]).toString('base64') },
+  ]);
+  assert.equal(results[1].callId, firstCall.callId);
+  assert.equal(results[1].content, undefined);
+  assert.equal(latestNativeToolResult(messages)?.callId, secondCall.callId);
+  assert.equal(latestNativeToolResult([
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [new vscode.LanguageModelTextPart('no')] },
+  ]), undefined);
 });
 
-test('reuses the last completed host result if recovery immediately repeats the same tool call', async () => {
-  const previousCall = new vscode.LanguageModelToolCallPart('qoder-native-late', 'run_in_terminal', { command: 'echo fixture' });
-  const history = [
-    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Run the command.')] },
-    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [previousCall] },
-    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(previousCall.callId,
-      [new vscode.LanguageModelTextPart('PREVIOUS_RESULT')])] },
-  ];
-  let replayed;
-  makeQuery = ({ options }) => {
-    const proxy = options.tools.find((name) => name.endsWith('_run_in_terminal'));
-    const handler = options.mcpServers['qoder-vscode-bridge'].instance._registeredTools[proxy].handler;
-    const iterator = (async function* () {
-      const input = { command: 'echo fixture' };
-      const pending = handler(input, {});
-      yield { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'repeat', name: proxy, input }] } };
-      replayed = await pending;
-      yield { type: 'result', subtype: 'success', result: 'Completed.', errors: [] };
-    })();
-    return { [Symbol.asyncIterator]() { return iterator; }, async close() {} };
-  };
-  const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
-  const output = [];
-  try {
-    await provider.provideLanguageModelChatResponse(model, history, { tools: [{ name: 'run_in_terminal', description: 'Run a command.', inputSchema: {
-      type: 'object', properties: { command: { type: 'string' } }, required: ['command'],
-    } }] }, { report(part) { output.push(part); } }, token);
-    assert.ok(output.every((part) => !(part instanceof vscode.LanguageModelToolCallPart)));
-    assert.match(JSON.stringify(replayed), /PREVIOUS_RESULT/);
-    assert.match(JSON.stringify(replayed), /not.*re.?execut/i);
-    assert.equal(provider.nativeSessions.size, 0);
-  } finally { provider.dispose(); }
-});
+test('thinking helpers probe the host constructor at runtime', () => {
+  assert.equal(thinkingDelta({ type: 'stream_event', event: { delta: { type: 'thinking_delta', thinking: 'abc' } } }), 'abc');
+  assert.equal(thinkingDelta({ type: 'stream_event', event: { delta: { type: 'text_delta', text: 'no' } } }), undefined);
+  assert.equal(thinkingDelta({ type: 'result' }), undefined);
 
-test('does not suppress a different tool call after recovering a session', async () => {
-  const previousCall = new vscode.LanguageModelToolCallPart('qoder-native-late', 'read_file', { filePath: 'one' });
-  const history = [
-    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelTextPart('Read two files.')] },
-    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [previousCall] },
-    { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(previousCall.callId,
-      [new vscode.LanguageModelTextPart('FIRST_RESULT')])] },
-  ];
-  makeQuery = ({ options }) => {
-    const proxy = options.tools.find((name) => name.endsWith('_read_file'));
-    const handler = options.mcpServers['qoder-vscode-bridge'].instance._registeredTools[proxy].handler;
-    const iterator = (async function* () {
-      const input = { filePath: 'two' };
-      const pending = handler(input, {});
-      yield { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'different', name: proxy, input }] } };
-      await pending;
-    })();
-    return { [Symbol.asyncIterator]() { return iterator; }, async close() {} };
-  };
-  const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
-  const output = [];
-  try {
-    await provider.provideLanguageModelChatResponse(model, history, { tools: [{ name: 'read_file', description: 'Read file.', inputSchema: {
-      type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'],
-    } }] }, { report(part) { output.push(part); } }, token);
-    const invocation = output.find((part) => part instanceof vscode.LanguageModelToolCallPart);
-    assert.equal(invocation?.input.filePath, 'two');
-  } finally { provider.dispose(); }
-});
-
-test('registers proxy tools with a passthrough schema that keeps undeclared fields', async () => {
-  let queryOptions;
-  makeQuery = ({ options }) => {
-    queryOptions = options;
-    return {
-      async *[Symbol.asyncIterator]() {},
-      async close() {},
-    };
-  };
-  const session = new NativeQoderSession({
-    pat: 'fake-token',
-    cwd: process.cwd(),
-    model: 'ultimate',
-    maxTurns: 3,
-    prompt: 'hello',
-    nativeTools: [{
-      name: 'read_file',
-      description: 'Read a file.',
-      inputSchema: {
-        type: 'object',
-        properties: { filePath: { type: 'string' } },
-        required: ['filePath'],
-      },
-    }],
-  });
-  try {
-    const proxyName = queryOptions.tools[0];
-    const registered = queryOptions.mcpServers['qoder-vscode-bridge']
-      .instance._registeredTools[proxyName];
-    assert.ok(registered);
-    const parsed = registered.inputSchema.safeParse({
-      filePath: 'README.md',
-      undeclared: 'kept',
-    });
-    assert.equal(parsed.success, true);
-    assert.deepEqual(parsed.data, {
-      filePath: 'README.md',
-      undeclared: 'kept',
-    });
-  } finally {
-    await session.close();
-  }
-});
-
-test('text-only streaming reports thinking parts only when the host exposes the constructor', async () => {
-  makeQuery = () => ({
-    async *[Symbol.asyncIterator]() {
-      yield { type: 'stream_event', event: { delta: { type: 'thinking_delta', thinking: 'hidden reasoning' } } };
-      yield { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'Visible answer' } } };
-      yield { type: 'result', subtype: 'success', result: 'Visible answer', errors: [] };
-    },
-    async close() {},
+  const reported = [];
+  const progress = { report(part) { reported.push(part); } };
+  reportThinkingDelta(progress, {
+    type: 'stream_event',
+    event: { delta: { type: 'thinking_delta', thinking: 'ignored-without-part' } },
   });
   const original = vscode.LanguageModelThinkingPart;
   try {
-    vscode.LanguageModelThinkingPart = undefined;
-    const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
-    const output = [];
-    try {
-      await request(provider, output);
-    } finally { provider.dispose(); }
-    assert.equal(output.some((part) => part.value === 'hidden reasoning'), false);
-    assert.ok(output.every((part) => part instanceof vscode.LanguageModelTextPart));
-    assert.ok(output.some((part) => part.value === 'Visible answer'));
+    delete vscode.LanguageModelThinkingPart;
+    assert.equal(supportsLanguageModelThinkingPart(), false);
+    assert.equal(createLanguageModelThinkingPart('x'), undefined);
+    reportThinkingDelta(progress, {
+      type: 'stream_event',
+      event: { delta: { type: 'thinking_delta', thinking: 'still ignored' } },
+    });
+    assert.equal(reported.length, 0);
 
     class ThinkingPart {
       constructor(value) { this.value = value; }
     }
     vscode.LanguageModelThinkingPart = ThinkingPart;
-    const thinkingProvider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
-    const thinkingOutput = [];
-    try {
-      await request(thinkingProvider, thinkingOutput);
-    } finally { thinkingProvider.dispose(); }
-    const thinkingPart = thinkingOutput.find((part) => part instanceof ThinkingPart);
-    assert.equal(thinkingPart?.value, 'hidden reasoning');
-    assert.ok(
-      thinkingOutput.some((part) =>
-        part instanceof vscode.LanguageModelTextPart && part.value === 'Visible answer'),
-    );
+    assert.equal(supportsLanguageModelThinkingPart(), true);
+    reportThinkingDelta(progress, {
+      type: 'stream_event',
+      event: { delta: { type: 'thinking_delta', thinking: 'reported' } },
+    });
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0] instanceof ThinkingPart, true);
+    assert.equal(reported[0].value, 'reported');
   } finally {
-    if (original === undefined) {
-      delete vscode.LanguageModelThinkingPart;
-    } else {
-      vscode.LanguageModelThinkingPart = original;
-    }
+    if (original === undefined) delete vscode.LanguageModelThinkingPart;
+    else vscode.LanguageModelThinkingPart = original;
   }
 });
 
-test('exposes the configured native tool limit through model capabilities', async () => {
-  const original = vscode.workspace.getConfiguration;
-  vscode.workspace.getConfiguration = () => ({
-    get(key, fallback) {
-      return key === 'maxNativeTools' ? 32 : fallback;
-    },
-  });
-  const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
-  provider.metadataSession.getAvailableModels = async () => [
-    { value: 'qmodel', displayName: 'Qmodel' },
-  ];
+test('falls back to the built-in model list when qodercli catalog loading fails', async () => {
+  const logs = [];
+  const fake = createFakeQoderCli();
   try {
-    const models = await provider.provideLanguageModelChatInformation({}, token);
-    assert.equal(models[0].capabilities.toolCalling, 32);
-  } finally {
-    vscode.workspace.getConfiguration = original;
+    const provider = new QoderModelProvider(
+      { async get() { return undefined; } },
+      (line) => logs.push(line),
+      fakeClient(fake.cliPath, {
+        listModels: async () => { throw new Error('catalog offline'); },
+      }),
+    );
+    const snapshot = await provider.getCatalogSnapshot();
+    assert.equal(snapshot.loadedFromQoder, false);
+    assert.deepEqual(snapshot.models.map((item) => item.id), ['Auto', 'Ultimate', 'Fast', 'Efficient']);
+    assert.ok(logs.some((line) => line.includes('model_catalog_fallback')));
+    assert.equal(logs.some((line) => line.includes('catalog offline')), false);
+
+    const local = await provider.getCatalogSnapshot({ allowNetwork: false });
+    assert.equal(local.loadedFromQoder, false);
+    assert.deepEqual(local.models.map((item) => item.id), ['Auto', 'Ultimate', 'Fast', 'Efficient']);
     provider.dispose();
+  } finally {
+    rmFake(fake);
+  }
+});
+
+test('loads the live catalog, exposes model information, and refreshes on command', async () => {
+  const fake = createFakeQoderCli();
+  try {
+    const client = fakeClient(fake.cliPath, {
+      listModels: async () => ['Fast', 'GLM-5.4'],
+    });
+    const provider = new QoderModelProvider({ async get() { return undefined; } }, () => {}, client);
+    let modelsChanged = 0;
+    provider.onDidChangeLanguageModelChatInformation(() => { modelsChanged += 1; });
+
+    assert.equal(await provider.refreshModels(), true);
+    assert.equal(modelsChanged, 1);
+    assert.equal(client.calls.clearCache, 1);
+    const snapshot = await provider.getCatalogSnapshot();
+    assert.equal(snapshot.loadedFromQoder, true);
+    assert.deepEqual(snapshot.models.map((item) => item.id), ['Fast', 'GLM-5.4']);
+
+    const info = await withConfig({ maxNativeTools: 32 }, () =>
+      provider.provideLanguageModelChatInformation({}, activeToken));
+    assert.equal(info.length, 2);
+    assert.equal(info[0].id, 'Fast');
+    assert.equal(info[0].capabilities.toolCalling, 32);
+
+    assert.equal((await provider.getCliStatus(true)).loggedIn, true);
+    assert.equal((await provider.getProbeInfo(true)).version, '1.1.109');
+    assert.equal(client.calls.status, 1);
+    assert.equal(client.calls.probe, 1);
+    assert.equal(typeof provider.getCreditSourceDescription(), 'string');
+    assert.match(provider.getCreditSourceDescription(), /result\.total_credits/);
+    provider.dispose();
+  } finally {
+    rmFake(fake);
+  }
+});
+
+test('requires local qodercli login unless a PAT is supplied and reports status failures', async () => {
+  const fake = createFakeQoderCli();
+  try {
+    let status = { loggedIn: false };
+    let statusThrows = false;
+    const client = fakeClient(fake.cliPath, {
+      status: async () => {
+        if (statusThrows) throw new Error('status command failed');
+        return status;
+      },
+    });
+    const provider = new QoderModelProvider({ async get() { return undefined; } }, () => {}, client);
+    try {
+      await assert.rejects(
+        () => response(provider, userMessages('hello')).promise,
+        /qodercli is not logged in.*qodercli login.*Personal Access Token/,
+      );
+      statusThrows = true;
+      await assert.rejects(
+        () => response(provider, userMessages('hello')).promise,
+        /Unable to verify qodercli login status: status command failed/,
+      );
+      provider.dispose();
+    } finally {
+      provider.dispose();
+    }
+  } finally {
+    rmFake(fake);
+  }
+});
+
+test('streams text and thinking through a real CLI session, records credits, and keeps prompts private', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'args.jsonl');
+  const logs = [];
+  const originalThinking = vscode.LanguageModelThinkingPart;
+  try {
+    class ThinkingPart {
+      constructor(value) { this.value = value; }
+    }
+    vscode.LanguageModelThinkingPart = ThinkingPart;
+    const client = fakeClient(fake.cliPath);
+    const provider = new QoderModelProvider(
+      { async get() { return 'fixture-secret-pat'; } },
+      (line) => logs.push(line),
+      client,
+    );
+    let creditsEvents = 0;
+    provider.onDidChangeCredits(() => { creditsEvents += 1; });
+
+    let responseResult;
+    await withEnv({
+      FAKE_QODER_ARGS_FILE: recordFile,
+      FAKE_QODER_TEXT: 'visible answer',
+      FAKE_QODER_RESULT_CREDITS: '2.75',
+    }, async () => {
+      responseResult = response(provider, userMessages('private prompt body'), { tools: [] });
+      await responseResult.promise;
+    });
+    const { output } = responseResult;
+
+    const thinking = output.find((part) => part instanceof ThinkingPart);
+    assert.equal(thinking?.value, 'fake-thinking');
+    const text = output.filter((part) => part instanceof vscode.LanguageModelTextPart)
+      .map((part) => part.value).join('');
+    assert.equal(text, 'visible answer');
+    assert.equal(provider.getCreditsSnapshot().turnCount, 1);
+    assert.equal(provider.getCreditsSnapshot().totalCredits, 2.75);
+    assert.equal(provider.getCreditsSnapshot().lastCredits, 2.75);
+    assert.equal(creditsEvents, 1);
+    assert.equal(typeof provider.getCreditsSnapshot().updatedAt, 'number');
+
+    const record = fake.readRecords(recordFile)[0];
+    assert.equal(record.hasPat, true);
+    assert.equal(client.calls.status, 0, 'PAT skips local login preflight');
+    assert.equal(record.args.includes('--mcp-config'), false);
+    assert.equal(record.args[record.args.indexOf('--tools') + 1], '');
+    const logsText = logs.join('\n');
+    assert.ok(logs.some((line) => line.includes('request_started')));
+    assert.ok(logs.some((line) => line.includes('request_completed')));
+    assert.equal(logsText.includes('fixture-secret-pat'), false);
+    assert.equal(logsText.includes('private prompt body'), false);
+    assert.equal(logsText.includes('visible answer'), false);
+
+    provider.resetCredits();
+    assert.deepEqual(provider.getCreditsSnapshot(), { turnCount: 0, totalCredits: 0 });
+    assert.equal(creditsEvents, 2);
+    provider.dispose();
+  } finally {
+    if (originalThinking === undefined) delete vscode.LanguageModelThinkingPart;
+    else vscode.LanguageModelThinkingPart = originalThinking;
+    rmFake(fake);
+  }
+});
+
+test('completes a native tool round trip through loopback MCP without built-in tool leaks', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'args.jsonl');
+  try {
+    const hostTool = {
+      name: 'run_in_terminal',
+      description: 'Run a command in VS Code.',
+      inputSchema: {
+        type: 'object',
+        properties: { command: { type: 'string' } },
+        required: ['command'],
+      },
+    };
+    const client = fakeClient(fake.cliPath);
+    const provider = new QoderModelProvider({ async get() { return 'fixture-pat'; } }, () => {}, client);
+    let first;
+    await withEnv({
+      FAKE_QODER_ARGS_FILE: recordFile,
+      FAKE_TOOL_ARGS: JSON.stringify({ command: 'echo provider' }),
+    }, async () => {
+      first = response(provider, userMessages('Run the host tool.'), {
+        tools: [hostTool],
+      });
+      await first.promise;
+    });
+
+    const call = first.output.find((part) => part instanceof vscode.LanguageModelToolCallPart);
+    assert.ok(call);
+    assert.ok(call.callId.startsWith('qoder-native-'));
+    assert.equal(call.name, 'run_in_terminal');
+    assert.deepEqual(call.input, { command: 'echo provider' });
+    assert.equal(provider.sessions.size, 1);
+    assert.equal(fake.readRecords(recordFile).length, 1);
+
+    const record = fake.readRecords(recordFile)[0];
+    assert.equal(record.args[record.args.indexOf('--tools') + 1], '');
+    assert.ok(record.args.includes('--strict-mcp-config'));
+    const mcp = JSON.parse(record.args[record.args.indexOf('--mcp-config') + 1]);
+    const server = mcp.mcpServers['qoder-vscode-bridge'];
+    assert.deepEqual(server.alwaysAllow, ['run_in_terminal']);
+    assert.deepEqual(server.toolOverrides, {
+      run_in_terminal: { alwaysLoad: true, exposedName: 'run_in_terminal' },
+    });
+    assert.equal(record.args[record.args.indexOf('--allowed-mcp-server-names') + 1], 'qoder-vscode-bridge');
+    assert.equal(server.alwaysAllow.includes('Bash'), false);
+
+    const history = [
+      ...userMessages('Run the host tool.'),
+      { role: vscode.LanguageModelChatMessageRole.Assistant, content: [call] },
+      {
+        role: vscode.LanguageModelChatMessageRole.User,
+        content: [new vscode.LanguageModelToolResultPart(call.callId, [
+          new vscode.LanguageModelTextPart('HOST_TOOL_PONG'),
+        ])],
+      },
+    ];
+    const second = response(provider, history, { tools: [hostTool] });
+    await second.promise;
+    const finalText = second.output.filter((part) => part instanceof vscode.LanguageModelTextPart)
+      .map((part) => part.value).join('');
+    assert.equal(finalText, 'TOOL_ACK:HOST_TOOL_PONG');
+    assert.equal(second.output.some((part) => part instanceof vscode.LanguageModelToolCallPart), false);
+    assert.equal(fake.readRecords(recordFile).length, 1, 'continuation reuses the same CLI session');
+    assert.equal(provider.sessions.size, 0);
+    assert.equal(provider.activeSessions.size, 0);
+    assert.equal(provider.getCreditsSnapshot().turnCount, 1);
+    provider.dispose();
+  } finally {
+    rmFake(fake);
+  }
+});
+
+test('reconstructs a fresh transcript when a tracked native session is missing', async () => {
+  const fake = createFakeQoderCli();
+  const logs = [];
+  try {
+    const provider = new QoderModelProvider(
+      { async get() { return 'fixture-pat'; } },
+      (line) => logs.push(line),
+      fakeClient(fake.cliPath),
+    );
+    const call = new vscode.LanguageModelToolCallPart('qoder-native-expired', 'run_in_terminal', { command: 'echo expired' });
+    const history = [
+      ...userMessages('[FAKE_NO_TOOL] Recover with the late result.'),
+      { role: vscode.LanguageModelChatMessageRole.Assistant, content: [call] },
+      {
+        role: vscode.LanguageModelChatMessageRole.User,
+        content: [new vscode.LanguageModelToolResultPart(call.callId, [
+          new vscode.LanguageModelTextPart('LATE_RESULT_FIXTURE'),
+        ])],
+      },
+    ];
+    let output;
+    await withEnv({ FAKE_QODER_TEXT: 'fallback answer' }, async () => {
+      const result = response(provider, history, {
+        tools: [{
+          name: 'run_in_terminal',
+          description: 'Run a command.',
+          inputSchema: { type: 'object' },
+        }],
+      });
+      output = result.output;
+      await result.promise;
+    });
+    const text = output.filter((part) => part instanceof vscode.LanguageModelTextPart)
+      .map((part) => part.value).join('');
+    assert.equal(text, 'fallback answer');
+    assert.equal(output.some((part) => part instanceof vscode.LanguageModelToolCallPart), false);
+    assert.ok(logs.some((line) => line.includes('native_session_missing')));
+    provider.dispose();
+  } finally {
+    rmFake(fake);
+  }
+});
+
+test('warns once per limit when host tools exceed maxNativeTools', async () => {
+  const fake = createFakeQoderCli();
+  const logs = [];
+  const warnings = [];
+  const previousWindow = vscode.window;
+  try {
+    vscode.window = {
+      async showWarningMessage(message) { warnings.push(message); },
+    };
+    const tools = Array.from({ length: 9 }, (_, index) => ({
+      name: `host_tool_${index}`,
+      description: `Host tool ${index}.`,
+      inputSchema: { type: 'object' },
+    }));
+    const provider = new QoderModelProvider(
+      { async get() { return 'fixture-pat'; } },
+      (line) => logs.push(line),
+      fakeClient(fake.cliPath),
+    );
+    await withConfig({ maxNativeTools: 8, nativeToolLoop: true }, async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const { promise } = response(provider, userMessages('[FAKE_NO_TOOL] hello'), { tools });
+        await promise;
+      }
+    });
+    const truncated = logs.filter((line) => line.includes('native_tools_truncated'));
+    assert.equal(truncated.length, 1);
+    assert.match(truncated[0], /"toolCount":9/);
+    assert.match(truncated[0], /"selectedCount":8/);
+    assert.match(truncated[0], /"maxNativeTools":8/);
+    assert.equal(warnings.length, 1);
+    provider.dispose();
+  } finally {
+    vscode.window = previousWindow;
+    rmFake(fake);
   }
 });
 
 test('does not warn when deduplicated host tools fit under maxNativeTools', async () => {
-  const original = vscode.workspace.getConfiguration;
-  const tools = [
-    { name: 'qoder_read_file', description: 'Read a workspace file.', inputSchema: { type: 'object' } },
-    { name: 'read_file', description: 'Read a file.', inputSchema: { type: 'object' } },
-    ...Array.from({ length: 7 }, (_, index) => ({
-      name: `host_tool_${index}`,
-      description: `Host tool ${index}.`,
-      inputSchema: { type: 'object' },
-    })),
-  ];
-  let queryOptions;
-  makeQuery = ({ options }) => {
-    queryOptions = options;
-    return {
-      async *[Symbol.asyncIterator]() {
-        yield { type: 'result', subtype: 'success', result: 'Done.', errors: [] };
-      },
-      async close() {},
-    };
-  };
-  vscode.workspace.getConfiguration = () => ({
-    get(key, fallback) {
-      return key === 'maxNativeTools' ? 8 : fallback;
-    },
-  });
+  const fake = createFakeQoderCli();
   const logs = [];
-  const provider = new QoderModelProvider(
-    { async get() { return 'fixture-token'; } },
-    (line) => logs.push(line),
-  );
   try {
-    await provider.provideLanguageModelChatResponse(
-      model,
-      messages,
-      { tools },
-      { report() {} },
-      token,
+    const tools = [
+      { name: 'qoder_read_file', description: 'Read a workspace file.', inputSchema: { type: 'object' } },
+      { name: 'read_file', description: 'Read a file.', inputSchema: { type: 'object' } },
+      ...Array.from({ length: 7 }, (_, index) => ({
+        name: `host_tool_${index}`,
+        description: `Host tool ${index}.`,
+        inputSchema: { type: 'object' },
+      })),
+    ];
+    const provider = new QoderModelProvider(
+      { async get() { return 'fixture-pat'; } },
+      (line) => logs.push(line),
+      fakeClient(fake.cliPath),
     );
-    assert.equal(queryOptions.tools.length, 8);
+    await withConfig({ maxNativeTools: 8, nativeToolLoop: true }, async () => {
+      const { promise } = response(provider, userMessages('[FAKE_NO_TOOL] hello'), { tools });
+      await promise;
+    });
     assert.equal(logs.some((line) => line.includes('native_tools_truncated')), false);
-  } finally {
-    vscode.workspace.getConfiguration = original;
     provider.dispose();
+  } finally {
+    rmFake(fake);
   }
 });
 
-test('keeps parallel long tool loops isolated through the provider and MCP boundary', { timeout: 10_000 }, async () => {
-  const turnsPerSession = 60;
-  const completed = [];
-  makeQuery = ({ prompt, options: queryOptions }) => {
-    const session = prompt.includes('SESSION_ALPHA') ? 'ALPHA' : 'BETA';
-    const proxy = queryOptions.tools.find((name) => name.endsWith('_read_file'));
-    const handler = queryOptions.mcpServers['qoder-vscode-bridge'].instance._registeredTools[proxy].handler;
-    const iterator = (async function* () {
-      for (let index = 0; index < turnsPerSession; index += 1) {
-        const input = { filePath: `${session}-${index}` };
-        const pending = handler(input, {});
-        yield { type: 'assistant', message: { content: [{
-          type: 'tool_use', id: `${session}-${index}`, name: proxy, input,
-        }] } };
-        const result = await pending;
-        assert.equal(result.content[0].text, `RESULT-${session}-${index}`);
-      }
-      completed.push(session);
-      yield { type: 'result', subtype: 'success', result: `DONE-${session}`, errors: [] };
-    })();
-    return { [Symbol.asyncIterator]() { return iterator; }, async close() {} };
-  };
-  const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
-  const options = { tools: [{ name: 'read_file', description: 'Read a fixture.', inputSchema: {
-    type: 'object', properties: { filePath: { type: 'string' } }, required: ['filePath'],
-  } }] };
-  async function run(session) {
-    const history = [{ role: vscode.LanguageModelChatMessageRole.User,
-      content: [new vscode.LanguageModelTextPart(`SESSION_${session}`)] }];
-    for (let index = 0; index <= turnsPerSession; index += 1) {
-      const output = [];
-      await provider.provideLanguageModelChatResponse(model, history, options, { report(part) { output.push(part); } }, token);
-      if (index === turnsPerSession) {
-        assert.equal(output.map((part) => part.value).join(''), `DONE-${session}`);
-        return;
-      }
-      const call = output.find((part) => part instanceof vscode.LanguageModelToolCallPart);
-      assert.equal(call.name, 'read_file');
-      assert.equal(call.input.filePath, `${session}-${index}`);
-      history.push({ role: vscode.LanguageModelChatMessageRole.Assistant, content: [call] },
-        { role: vscode.LanguageModelChatMessageRole.User, content: [new vscode.LanguageModelToolResultPart(call.callId,
-          [new vscode.LanguageModelTextPart(`RESULT-${session}-${index}`)])] });
-    }
-  }
+test('cancels an active provider request with an AbortError and releases sessions', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'args.jsonl');
   try {
-    await Promise.all([run('ALPHA'), run('BETA')]);
-    assert.deepEqual(completed.sort(), ['ALPHA', 'BETA']);
-    assert.equal(provider.nativeSessions.size, 0);
-  } finally { provider.dispose(); }
+    let cancelListener;
+    const token = {
+      isCancellationRequested: false,
+      onCancellationRequested(listener) {
+        cancelListener = listener;
+        return { dispose() {} };
+      },
+    };
+    const provider = new QoderModelProvider(
+      { async get() { return 'fixture-pat'; } },
+      () => {},
+      fakeClient(fake.cliPath),
+    );
+    await withEnv({
+      FAKE_QODER_ARGS_FILE: recordFile,
+    }, async () => {
+      const { promise } = response(provider, userMessages('[FAKE_HANG]'), { tools: [] }, token);
+      await waitFor(() => provider.activeSessions.size === 1);
+      token.isCancellationRequested = true;
+      cancelListener();
+      await assert.rejects(promise, (error) => error.name === 'AbortError');
+      await waitFor(() => provider.activeSessions.size === 0);
+    });
+    provider.dispose();
+  } finally {
+    rmFake(fake);
+  }
 });
+
+test('disposing the provider rejects future calls and closes active sessions', async () => {
+  const provider = new QoderModelProvider({ async get() { return undefined; } });
+  provider.dispose();
+  assert.deepEqual(
+    await provider.provideLanguageModelChatInformation({}, activeToken),
+    [],
+  );
+  await assert.rejects(
+    () => provider.provideLanguageModelChatResponse(model, userMessages('hi'), {}, { report() {} }, activeToken),
+    /disposed/,
+  );
+  assert.equal(await provider.refreshModels(), false);
+  assert.equal(cancellationError().name, 'AbortError');
+});
+
+function rmFake(fake) {
+  rmSync(fake.dir, { recursive: true, force: true });
+}

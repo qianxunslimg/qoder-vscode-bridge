@@ -2,279 +2,185 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  FALLBACK_MODEL_NAMES,
   buildModelQueryOptions,
   catalogToDescriptors,
+  descriptorOrDefaults,
+  descriptorsFromModelNames,
+  fallbackModelDescriptors,
+  fallbackModelNames,
   formatBillingLabel,
   formatTokenCount,
   isModelFree,
-  modelInfoToDescriptor,
+  modelDescriptorFromName,
 } from '../out/modelCatalog.js';
 import { descriptorToInformation } from '../out/modelInformation.js';
 
-test('marks Qoder models selectable and Agent-mode compatible', () => {
-  const info = descriptorToInformation({
-    id: 'qmodel_38max',
-    name: 'Qwen3.8-Max',
-    maxInputTokens: 968_000,
-    maxOutputTokens: 32_000,
-    maxContextWindow: 1_000_000,
-    imageInput: true,
-  });
+test('builds predictable descriptors from qodercli model names', () => {
+  const auto = modelDescriptorFromName(' Auto ');
+  assert.ok(auto);
+  assert.equal(auto.id, 'Auto');
+  assert.equal(auto.detail, '自动选择');
+  assert.equal(auto.isDefault, true);
+  assert.equal(auto.isReasoning, false);
+  assert.deepEqual(auto.efforts, []);
+  assert.equal(auto.defaultEffort, undefined);
+  assert.equal(auto.supportsDisabled, false);
+  assert.equal(auto.imageInput, true);
+  assert.equal(auto.toolCalling, true);
+  assert.equal(auto.maxContextWindow, 1_000_000);
+  assert.equal(auto.defaultContextWindow, 200_000);
+  assert.equal(auto.maxInputTokens, 114_688);
+  assert.equal(auto.maxOutputTokens, 8_192);
+  assert.deepEqual(auto.availableContextWindows, [200_000, 400_000, 1_000_000]);
 
-  assert.equal(info.isUserSelectable, true);
-  assert.equal(info.isBYOK, true);
-  assert.equal(info.capabilities.toolCalling, true);
+  const fast = modelDescriptorFromName('Fast');
+  assert.equal(fast?.detail, '快速响应');
+  assert.equal(fast?.isDefault, false);
+  assert.equal(fast?.isReasoning, true);
+  assert.equal(fast?.defaultEffort, 'medium');
+  assert.equal(fast?.supportsDisabled, true);
+  assert.deepEqual(fast?.efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+
+  const flash = modelDescriptorFromName('Qwen3.8-Flash');
+  assert.equal(flash?.detail, '快速响应');
+  const pro = modelDescriptorFromName('DeepSeek-V4-Pro');
+  assert.equal(pro?.detail, '推理模型');
+  assert.equal(modelDescriptorFromName('   '), undefined);
 });
 
-test('maps a Qoder frontier model to its real id and maximum context', () => {
-  const descriptor = modelInfoToDescriptor({
-    value: 'qmodel_38max',
-    displayName: 'Qwen3.8-Max',
-    description: 'Reasoning model',
-    isEnabled: true,
-    isVl: true,
-    isReasoning: true,
-    efforts: ['low', 'medium', 'xhigh'],
-    defaultEffort: 'medium',
-    supportsDisabled: true,
-    priceFactor: 0.5,
-    maxInputTokens: 180_000,
-    maxOutputTokens: 32_000,
-    availableContextWindows: [200_000, 400_000, 1_000_000],
-    defaultContextWindow: 200_000,
-  });
-
-  assert.ok(descriptor);
-  assert.equal(descriptor.id, 'qmodel_38max');
-  assert.equal(descriptor.name, 'Qwen3.8-Max');
-  assert.equal(descriptor.maxContextWindow, 1_000_000);
-  assert.equal(descriptor.maxOutputTokens, 32_000);
-  assert.equal(descriptor.maxInputTokens, 968_000);
-  assert.equal(descriptor.imageInput, true);
-  assert.equal(descriptor.priceFactor, 0.5);
-  assert.match(descriptor.detail ?? '', /0\.5x/);
-  assert.deepEqual(descriptor.efforts, ['low', 'medium', 'xhigh']);
-  assert.equal(descriptor.defaultEffort, 'medium');
-  assert.equal(descriptor.supportsDisabled, true);
+test('deduplicates model names while preserving account order', () => {
+  const names = ['GLM-5.4', 'Auto', 'GLM-5.4', '  Fast  ', '', 'Kimi-K3.1-Pro'];
+  assert.deepEqual(descriptorsFromModelNames(names).map((model) => model.id), [
+    'GLM-5.4',
+    'Auto',
+    'Fast',
+    'Kimi-K3.1-Pro',
+  ]);
+  assert.deepEqual(
+    catalogToDescriptors(['Ultimate', 'Fast']).map((model) => model.name),
+    ['Ultimate', 'Fast'],
+  );
 });
 
-test('does not display a misleading zero price factor', () => {
-  const descriptor = modelInfoToDescriptor({
-    value: 'free-model',
-    displayName: 'Free model',
-    isEnabled: true,
-    priceFactor: 0,
-    maxInputTokens: 100,
-    maxOutputTokens: 20,
-  });
-
-  assert.ok(descriptor);
-  assert.equal(descriptor.priceFactor, undefined);
-  assert.doesNotMatch(descriptor.detail ?? '', /0x/);
-  assert.match(descriptor.detail ?? '', /free/);
+test('provides a built-in fallback model list', () => {
+  assert.deepEqual(fallbackModelNames(), [...FALLBACK_MODEL_NAMES]);
+  assert.deepEqual(fallbackModelDescriptors().map((model) => model.id), [
+    'Auto',
+    'Ultimate',
+    'Fast',
+    'Efficient',
+  ]);
+  const defaults = descriptorOrDefaults({ id: 'x', name: 'X', maxInputTokens: 0, maxOutputTokens: 0, imageInput: false });
+  assert.equal(defaults.maxInputTokens, 114_688);
+  assert.equal(defaults.maxOutputTokens, 8_192);
+  assert.equal(defaults.imageInput, false);
+  assert.equal(defaults.toolCalling, true);
 });
 
-test('preserves explicit maxInputTokens when the SDK omits maxOutputTokens', () => {
-  const descriptor = modelInfoToDescriptor({
-    value: 'frontier',
-    displayName: 'Frontier',
-    isEnabled: true,
-    maxInputTokens: 180_000,
-    availableContextWindows: [200_000, 400_000, 1_000_000],
-    defaultContextWindow: 200_000,
-  });
-
-  assert.ok(descriptor);
-  assert.equal(descriptor.maxOutputTokens, 8_192);
-  assert.equal(descriptor.maxContextWindow, 1_000_000);
-  assert.equal(descriptor.maxInputTokens, 180_000);
-});
-
-test('treats zero price factor and explicit free flag consistently', () => {
+test('formats token counts and credit billing labels', () => {
+  assert.equal(formatTokenCount(1_000_000), '1M');
+  assert.equal(formatTokenCount(1_500_000), '1.5M');
+  assert.equal(formatTokenCount(200_000), '200K');
+  assert.equal(formatTokenCount(500), '500');
   assert.equal(isModelFree({ priceFactor: 0 }), true);
   assert.equal(isModelFree({ isFree: true }), true);
   assert.equal(isModelFree({ isFree: true, priceFactor: 0.5 }), false);
-  assert.equal(formatBillingLabel({ priceFactor: 0 }), '免费（Qoder目录）');
-  assert.equal(formatBillingLabel({ isFree: true }), '免费（Qoder目录）');
+  assert.equal(isModelFree({}), false);
+  assert.equal(formatBillingLabel({ priceFactor: 0 }), '免费（Qoder CLI）');
+  assert.equal(formatBillingLabel({ isFree: true }), '免费（Qoder CLI）');
   assert.equal(formatBillingLabel({ priceFactor: 0.5 }), '0.5x');
   assert.equal(formatBillingLabel({}), '计费未提供');
-  assert.equal(formatTokenCount(1_000_000), '1M');
+});
 
-  const descriptor = modelInfoToDescriptor({
-    value: 'free-model',
-    displayName: 'Free model',
-    isEnabled: true,
-    priceFactor: 0,
+test('sends the maximum advertised context window by default', () => {
+  const descriptor = modelDescriptorFromName('Fast');
+  assert.deepEqual(buildModelQueryOptions(descriptor), {
+    model: 'Fast',
+    extraArgs: { 'context-window': '1000000' },
   });
-  assert.ok(descriptor);
-  assert.equal(descriptor.isFree, true);
-  assert.equal(descriptor.priceFactor, undefined);
-});
-
-test('supports an optional configured tool-calling cap without changing the default', () => {
-  const descriptor = {
-    id: 'qmodel',
-    name: 'Qmodel',
-    maxInputTokens: 100,
-    maxOutputTokens: 20,
-    imageInput: false,
-  };
-  assert.equal(descriptorToInformation(descriptor).capabilities.toolCalling, true);
-  assert.equal(
-    descriptorToInformation(descriptor, { maxTools: 32 }).capabilities.toolCalling,
-    32,
-  );
-  assert.equal(
-    descriptorToInformation(
-      { ...descriptor, toolCalling: false },
-      { maxTools: 32 },
-    ).capabilities.toolCalling,
-    false,
-  );
-});
-
-test('prefers a numeric credit factor when the catalog also marks a model free', () => {
-  const descriptor = modelInfoToDescriptor({
-    value: 'qmodel_38max',
-    displayName: 'Qwen3.8-Max',
-    isEnabled: true,
-    isFree: true,
-    priceFactor: 0.5,
-    maxInputTokens: 100,
-    maxOutputTokens: 20,
-  });
-
-  assert.ok(descriptor);
-  assert.equal(descriptor.priceFactor, 0.5);
-  assert.match(descriptor.detail ?? '', /0\.5x/);
-  assert.doesNotMatch(descriptor.detail ?? '', /free/);
-});
-
-test('filters disabled models and preserves account catalog order', () => {
-  const descriptors = catalogToDescriptors([
-    {
-      value: 'first',
-      displayName: 'First',
-      isEnabled: true,
-      maxInputTokens: 100,
-      maxOutputTokens: 20,
-    },
-    {
-      value: 'disabled',
-      displayName: 'Disabled',
-      isEnabled: false,
-      maxInputTokens: 100,
-      maxOutputTokens: 20,
-    },
-    {
-      value: 'second',
-      displayName: 'Second',
-      isEnabled: true,
-      maxInputTokens: 200,
-      maxOutputTokens: 20,
-    },
-  ]);
-
-  assert.deepEqual(
-    descriptors.map((model) => model.id),
-    ['first', 'second'],
-  );
-});
-
-test('routes the selected concrete model with its maximum context window', () => {
-  const options = buildModelQueryOptions({
-    id: 'dmodel',
-    name: 'DeepSeek-V4-Pro',
-    maxInputTokens: 968_000,
-    maxOutputTokens: 32_000,
-    maxContextWindow: 1_000_000,
-    imageInput: true,
-  });
-
-  assert.deepEqual(options, {
-    model: 'dmodel',
+  assert.deepEqual(buildModelQueryOptions(descriptor, { reasoningEffort: 'auto' }), {
+    model: 'Fast',
     extraArgs: { 'context-window': '1000000' },
   });
 });
 
-test('does not send a context flag when the catalog has no context metadata', () => {
-  const options = buildModelQueryOptions({
-    id: 'auto',
+test('honors context overrides only when advertised and supports default/maximum policies', () => {
+  const descriptor = {
+    ...modelDescriptorFromName('Fast'),
+    availableContextWindows: [200_000, 400_000, 1_000_000],
+    defaultContextWindow: 200_000,
+    maxContextWindow: 1_000_000,
+  };
+  assert.deepEqual(buildModelQueryOptions(descriptor, {
+    contextWindow: 400_000,
+    contextWindowPolicy: 'maximum',
+  }).extraArgs, { 'context-window': '400000' });
+
+  assert.deepEqual(buildModelQueryOptions(descriptor, {
+    contextWindow: 300_000,
+    contextWindowPolicy: 'default',
+  }).extraArgs, { 'context-window': '200000' });
+
+  assert.deepEqual(buildModelQueryOptions(descriptor, {
+    contextWindowPolicy: 'maximum',
+  }).extraArgs, { 'context-window': '1000000' });
+
+  const noContextMetadata = {
+    id: 'Auto',
     name: 'Auto',
     maxInputTokens: 114_688,
     maxOutputTokens: 8_192,
     imageInput: false,
-  });
-
-  assert.deepEqual(options, { model: 'auto' });
+  };
+  assert.deepEqual(buildModelQueryOptions(noContextMetadata), { model: 'Auto', extraArgs: {} });
 });
 
-test('uses the server default context when requested', () => {
-  const options = buildModelQueryOptions(
-    {
-      id: 'kmodel_latest',
-      maxContextWindow: 1_000_000,
-      defaultContextWindow: 200_000,
-      efforts: ['low', 'high', 'max'],
-      supportsDisabled: true,
-    },
-    { contextWindowPolicy: 'default', reasoningEffort: 'high' },
-  );
-
-  assert.deepEqual(options, {
-    model: 'kmodel_latest',
-    extraArgs: {
-      'context-window': '200000',
-      'reasoning-effort': 'high',
-    },
+test('only sends reasoning efforts supported by the selected model', () => {
+  const fast = modelDescriptorFromName('Fast');
+  assert.deepEqual(buildModelQueryOptions(fast, { reasoningEffort: 'high' }).extraArgs, {
+    'context-window': '1000000',
+    'reasoning-effort': 'high',
   });
-});
-
-test('uses a per-model context override when it is advertised', () => {
-  const options = buildModelQueryOptions(
-    {
-      id: 'kmodel',
-      maxContextWindow: 1_000_000,
-      defaultContextWindow: 200_000,
-      availableContextWindows: [200_000, 1_000_000],
-    },
-    { contextWindow: 200_000, contextWindowPolicy: 'maximum' },
-  );
-
-  assert.deepEqual(options, {
-    model: 'kmodel',
-    extraArgs: { 'context-window': '200000' },
+  assert.deepEqual(buildModelQueryOptions(fast, { reasoningEffort: 'off' }).extraArgs, {
+    'context-window': '1000000',
+    'reasoning-effort': 'off',
   });
-});
 
-test('does not send an unsupported reasoning effort', () => {
-  const options = buildModelQueryOptions(
-    {
-      id: 'kmodel',
-      maxContextWindow: 256_000,
-      efforts: [],
-      supportsDisabled: false,
-    },
-    { contextWindowPolicy: 'maximum', reasoningEffort: 'max' },
-  );
+  const auto = modelDescriptorFromName('Auto');
+  assert.deepEqual(buildModelQueryOptions(auto, { reasoningEffort: 'max' }).extraArgs, {
+    'context-window': '1000000',
+  });
+  assert.deepEqual(buildModelQueryOptions(auto, { reasoningEffort: 'off' }).extraArgs, {
+    'context-window': '1000000',
+  });
 
-  assert.deepEqual(options, {
-    model: 'kmodel',
-    extraArgs: { 'context-window': '256000' },
+  const restricted = {
+    id: 'restricted',
+    name: 'Restricted',
+    maxInputTokens: 100,
+    maxOutputTokens: 20,
+    imageInput: false,
+    maxContextWindow: 256_000,
+    efforts: ['low'],
+    supportsDisabled: false,
+  };
+  assert.deepEqual(buildModelQueryOptions(restricted, { reasoningEffort: 'max' }).extraArgs, {
+    'context-window': '256000',
+  });
+  assert.deepEqual(buildModelQueryOptions(restricted, { reasoningEffort: 'off' }).extraArgs, {
+    'context-window': '256000',
   });
 });
 
-test('can explicitly disable thinking when the model advertises it', () => {
-  const options = buildModelQueryOptions(
-    {
-      id: 'qmodel',
-      supportsDisabled: true,
-    },
-    { reasoningEffort: 'off' },
-  );
-
-  assert.deepEqual(options, {
-    model: 'qmodel',
-    extraArgs: { 'reasoning-effort': 'off' },
-  });
+test('maps descriptors into selectable VS Code model information', () => {
+  const descriptor = modelDescriptorFromName('Qwen3.8-Max');
+  const info = descriptorToInformation(descriptor, { maxTools: 32 });
+  assert.equal(info.id, 'Qwen3.8-Max');
+  assert.equal(info.name, 'Qwen3.8-Max');
+  assert.equal(info.isUserSelectable, true);
+  assert.equal(info.isBYOK, true);
+  assert.equal(info.capabilities.toolCalling, 32);
+  assert.equal(info.capabilities.imageInput, true);
+  assert.equal(descriptorToInformation({ ...descriptor, toolCalling: false }, { maxTools: 32 }).capabilities.toolCalling, false);
 });
