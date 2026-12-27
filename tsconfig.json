@@ -13,7 +13,7 @@
       "vscode"
     ],
     "strict": true,
-    "sourceMap": true,
+    "sourceMap": false,
     "declaration": false,
     "esModuleInterop": true,
     "skipLibCheck": true

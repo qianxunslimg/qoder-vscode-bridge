@@ -42,9 +42,7 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Verify VSIX packaging
-        env:
-          VSIX_TARGET: linux-x64
+      - name: Verify universal VSIX packaging
         run: |
-          echo "Packaging VSIX for target ${VSIX_TARGET}; the bundled Qoder worker runtime is platform-specific."
+          echo "Packaging the universal VSIX (no node_modules, no platform-specific target)."
           npm run package

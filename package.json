@@ -1,7 +1,7 @@
 {
   "name": "qoder-vscode-bridge",
   "displayName": "Qoder Team Bridge for VS Code Chat",
-  "description": "An unofficial VS Code companion for Qoder Team and business accounts, bringing Qoder models into VS Code native Chat. International Qoder Team has no primary official VS Code native Chat plugin.",
+  "description": "An unofficial VS Code companion for Qoder Team and business accounts, bringing Qoder models into VS Code native Chat through qodercli and a loopback MCP server.",
   "version": "1.0.6",
   "publisher": "qianxunslimg",
   "icon": "media/icon.png",
@@ -112,32 +112,25 @@
     "configuration": {
       "title": "Qoder Bridge",
       "properties": {
+        "qoderBridge.cliPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the qodercli executable. Leave empty to search PATH (or set QODER_CLI_PATH). qodercli must be installed and either logged in via \"qodercli login\" or supplied with an optional Personal Access Token."
+        },
         "qoderBridge.modelOverrides": {
           "type": "object",
           "default": {},
-          "description": "Per-model context and reasoning overrides maintained by the Qoder Control Center."
-        },
-        "qoderBridge.maxTurns": {
-          "type": "number",
-          "minimum": 1,
-          "maximum": 100,
-          "default": 100,
-          "description": "Maximum Qoder tool-loop turns for one Chat request."
+          "description": "Per-model context window and reasoning effort overrides maintained by the Qoder Control Center."
         },
         "qoderBridge.includePartialMessages": {
           "type": "boolean",
           "default": true,
-          "description": "Stream Qoder text deltas into Copilot Chat when available."
-        },
-        "qoderBridge.showActivity": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show Qoder plan, progress, tool results, task, and retry activity in Copilot Chat. Raw hidden reasoning is never displayed."
+          "description": "Stream Qoder text and thinking deltas into Copilot Chat when the host supports them."
         },
         "qoderBridge.nativeToolLoop": {
           "type": "boolean",
           "default": true,
-          "description": "Delegate tools supplied by Copilot Chat to VS Code's native tool loop. Requests without host tools explicitly disable Qoder SDK built-in tools."
+          "description": "Expose VS Code host tools to Qoder through a loopback MCP server and delegate execution to VS Code's native tool loop. Requests without host tools run qodercli with built-in tools disabled (--tools \"\")."
         },
         "qoderBridge.nativeToolResultTimeoutMs": {
           "type": "number",
@@ -151,18 +144,18 @@
           "minimum": 30000,
           "maximum": 1800000,
           "default": 300000,
-          "description": "Maximum wait without meaningful model progress, in milliseconds (300000 = 5 minutes; 1800000 = 30 minutes). Does not limit a running VS Code host tool."
+          "description": "Maximum wait without meaningful qodercli progress, in milliseconds (300000 = 5 minutes; 1800000 = 30 minutes). Does not limit a running VS Code host tool."
         },
         "qoderBridge.debugLogging": {
           "type": "boolean",
           "default": true,
-          "description": "Write native bridge lifecycle diagnostics to the 'Qoder Bridge' OutputChannel. Only metadata and text lengths are recorded; prompts, file contents, paths, and tokens are omitted."
+          "description": "Write native bridge lifecycle diagnostics to the 'Qoder Bridge' OutputChannel. Only metadata, event names, and text lengths are recorded; prompts, file contents, paths, tokens, and MCP secrets are omitted."
         },
         "qoderBridge.maxNativeTools": {
           "type": "number",
           "minimum": 8,
           "maximum": 128,
-          "default": 91,
+          "default": 128,
           "description": "Maximum number of VS Code host tools exposed to one Qoder request. Selection is deterministic and keeps terminal and core coding tools first. When host tools exceed this limit, extras are truncated with a one-time warning per limit."
         },
         "qoderBridge.maxInlineReferenceChars": {
@@ -177,25 +170,19 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
-    "check": "npm run compile",
+    "check": "tsc --noEmit",
+    "bundle": "node ./scripts/bundle.mjs",
     "test": "npm run compile && node --test test/*.test.mjs",
-    "validate": "npm test",
-    "smoke": "node ./scripts/smoke.mjs",
-    "catalog:smoke": "node ./scripts/catalog-smoke.mjs",
-    "model:smoke": "node ./scripts/model-smoke.mjs",
-    "native:smoke": "node --require ./scripts/vscode-mock-require.cjs ./scripts/native-tool-loop-smoke.mjs",
-    "provider:native:smoke": "node --require ./scripts/vscode-mock-require.cjs ./scripts/provider-native-loop-smoke.mjs",
-    "vscode:prepublish": "npm run compile",
+    "validate": "npm run check && npm test",
+    "smoke": "npm run compile && node ./scripts/smoke.mjs",
+    "vscode:prepublish": "npm run bundle",
     "package": "node ./scripts/package-vsix.mjs"
-  },
-  "dependencies": {
-    "@qoder-ai/qoder-agent-sdk": "1.0.59",
-    "zod": "^4.1.12"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
     "@types/vscode": "1.106.0",
     "@vscode/vsce": "4.1.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.2"
   },
   "overrides": {

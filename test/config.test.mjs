@@ -5,99 +5,129 @@ import '../scripts/vscode-mock-require.cjs';
 import vscode from '../scripts/vscode-mock-runtime.cjs';
 
 const {
-  readConfig,
+  DEFAULT_MAX_INLINE_REFERENCE_CHARS,
+  DEFAULT_MAX_NATIVE_TOOLS,
   DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
   DEFAULT_SDK_IDLE_TIMEOUT_MS,
-  DEFAULT_MAX_NATIVE_TOOLS,
+  REASONING_EFFORTS,
+  readConfig,
+  readModelOverrides,
 } = await import('../out/config.js');
 
-test('exposes the complete current VS Code host tool set by default', () => {
-  assert.equal(DEFAULT_MAX_NATIVE_TOOLS, 91);
-  assert.equal(readConfig().maxNativeTools, DEFAULT_MAX_NATIVE_TOOLS);
-});
-
-test('allows up to 100 turns by default without overriding a custom value', () => {
-  assert.equal(readConfig().maxTurns, 100);
+function withConfiguration(handler, fn) {
   const original = vscode.workspace.getConfiguration;
+  vscode.workspace.getConfiguration = () => ({ get: handler, async update() {} });
   try {
-    vscode.workspace.getConfiguration = () => ({
-      get(key, fallback) { return key === 'maxTurns' ? 25 : fallback; },
-    });
-    assert.equal(readConfig().maxTurns, 25);
+    return fn();
   } finally {
     vscode.workspace.getConfiguration = original;
   }
+}
+
+test('defaults match the qodercli bridge configuration', () => {
+  const config = readConfig();
+  assert.equal(config.cliPath, '');
+  assert.deepEqual(config.modelOverrides, {});
+  assert.equal(config.includePartialMessages, true);
+  assert.equal(config.nativeToolLoop, true);
+  assert.equal(config.nativeToolResultTimeoutMs, DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS);
+  assert.equal(config.nativeToolResultTimeoutMs, 300_000);
+  assert.equal(config.sdkIdleTimeoutMs, DEFAULT_SDK_IDLE_TIMEOUT_MS);
+  assert.equal(config.debugLogging, true);
+  assert.equal(config.maxNativeTools, DEFAULT_MAX_NATIVE_TOOLS);
+  assert.equal(config.maxNativeTools, 128);
+  assert.equal(config.maxInlineReferenceChars, DEFAULT_MAX_INLINE_REFERENCE_CHARS);
+  assert.equal(config.maxInlineReferenceChars, 24_000);
+  assert.deepEqual(REASONING_EFFORTS, ['auto', 'low', 'medium', 'high', 'xhigh', 'max', 'off']);
 });
 
-test('keeps inline references bounded by default', () => {
-  assert.equal(readConfig().maxInlineReferenceChars, 24000);
-});
-
-test('waits five minutes for a native tool result by default', () => {
-  assert.equal(
-    readConfig().nativeToolResultTimeoutMs,
-    DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
-  );
-});
-
-test('bounds SDK message inactivity independently of host tool duration', () => {
-  assert.equal(readConfig().sdkIdleTimeoutMs, DEFAULT_SDK_IDLE_TIMEOUT_MS);
-
-  const original = vscode.workspace.getConfiguration;
-  try {
-    vscode.workspace.getConfiguration = () => ({
-      get(key, fallback) {
-        if (key === 'sdkIdleTimeoutMs') return 1;
-        if (key === 'nativeToolResultTimeoutMs') return 1_800_000;
-        return fallback;
-      },
+test('reads custom values and trims the CLI path', () => {
+  withConfiguration((key, fallback) => ({
+    cliPath: '  /opt/qodercli  ',
+    includePartialMessages: false,
+    nativeToolLoop: false,
+    debugLogging: false,
+    modelOverrides: { Fast: { reasoningEffort: 'high', contextWindow: 400_000 } },
+  }[key] ?? fallback), () => {
+    const config = readConfig();
+    assert.equal(config.cliPath, '/opt/qodercli');
+    assert.equal(config.includePartialMessages, false);
+    assert.equal(config.nativeToolLoop, false);
+    assert.equal(config.debugLogging, false);
+    assert.deepEqual(config.modelOverrides, {
+      Fast: { reasoningEffort: 'high', contextWindow: 400_000 },
     });
-    assert.equal(readConfig().sdkIdleTimeoutMs, 30_000);
-    assert.equal(readConfig().nativeToolResultTimeoutMs, 1_800_000);
-
-    vscode.workspace.getConfiguration = () => ({
-      get(key, fallback) {
-        return key === 'sdkIdleTimeoutMs' ? Number.POSITIVE_INFINITY : fallback;
-      },
-    });
-    assert.equal(readConfig().sdkIdleTimeoutMs, DEFAULT_SDK_IDLE_TIMEOUT_MS);
-  } finally {
-    vscode.workspace.getConfiguration = original;
-  }
+  });
 });
 
 test('clamps and falls back for non-finite or out-of-range numeric settings', () => {
-  const original = vscode.workspace.getConfiguration;
-  try {
-    vscode.workspace.getConfiguration = () => ({
-      get(key, fallback) {
-        switch (key) {
-          case 'maxTurns':
-            return Number.NaN;
-          case 'maxNativeTools':
-            return 999.9;
-          case 'nativeToolResultTimeoutMs':
-            return -1;
-          case 'sdkIdleTimeoutMs':
-            return 'not-a-number';
-          case 'maxInlineReferenceChars':
-            return -5;
-          default:
-            return fallback;
-        }
-      },
-    });
+  withConfiguration((key, fallback) => {
+    switch (key) {
+      case 'maxNativeTools':
+        return 999.9;
+      case 'nativeToolResultTimeoutMs':
+        return -1;
+      case 'sdkIdleTimeoutMs':
+        return 'not-a-number';
+      case 'maxInlineReferenceChars':
+        return -5;
+      default:
+        return fallback;
+    }
+  }, () => {
     const config = readConfig();
-    assert.equal(config.maxTurns, 100);
     assert.equal(config.maxNativeTools, 128);
     assert.equal(config.nativeToolResultTimeoutMs, 5_000);
     assert.equal(config.sdkIdleTimeoutMs, DEFAULT_SDK_IDLE_TIMEOUT_MS);
     assert.equal(config.maxInlineReferenceChars, 0);
-  } finally {
-    vscode.workspace.getConfiguration = original;
-  }
+  });
+
+  withConfiguration((key, fallback) => {
+    if (key === 'sdkIdleTimeoutMs') return 1;
+    if (key === 'nativeToolResultTimeoutMs') return 1_800_000;
+    if (key === 'maxNativeTools') return 1;
+    return fallback;
+  }, () => {
+    const config = readConfig();
+    assert.equal(config.sdkIdleTimeoutMs, 30_000);
+    assert.equal(config.nativeToolResultTimeoutMs, 1_800_000);
+    assert.equal(config.maxNativeTools, 8);
+  });
+
+  withConfiguration((key, fallback) => {
+    if (key === 'sdkIdleTimeoutMs') return Number.POSITIVE_INFINITY;
+    if (key === 'includePartialMessages') return 'yes';
+    if (key === 'cliPath') return 123;
+    return fallback;
+  }, () => {
+    const config = readConfig();
+    assert.equal(config.sdkIdleTimeoutMs, DEFAULT_SDK_IDLE_TIMEOUT_MS);
+    assert.equal(config.includePartialMessages, true);
+    assert.equal(config.cliPath, '');
+  });
 });
 
-test('enables bridge diagnostics by default', () => {
-  assert.equal(readConfig().debugLogging, true);
+test('validates per-model overrides and drops malformed fields', () => {
+  const overrides = readModelOverrides({
+    ' Fast ': { reasoningEffort: 'high', contextWindow: 400_000, contextWindowPolicy: 'default' },
+    invalidEffort: { reasoningEffort: 'extreme' },
+    invalidWindowLow: { contextWindow: 512 },
+    invalidWindowHigh: { contextWindow: 10_000_001 },
+    invalidWindowType: { contextWindow: '400000' },
+    invalidPolicy: { contextWindowPolicy: 'minimal' },
+    fractional: { contextWindow: 200_000.9 },
+    empty: {},
+    '   ': { reasoningEffort: 'low' },
+    array: [],
+    null: null,
+    string: 'nope',
+  });
+
+  assert.deepEqual(overrides, {
+    Fast: { reasoningEffort: 'high', contextWindow: 400_000, contextWindowPolicy: 'default' },
+    fractional: { contextWindow: 200_000 },
+  });
+  assert.deepEqual(readModelOverrides(null), {});
+  assert.deepEqual(readModelOverrides([]), {});
+  assert.deepEqual(readModelOverrides('invalid'), {});
 });

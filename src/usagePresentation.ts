@@ -1,5 +1,3 @@
-import type { UsageInfo } from '@qoder-ai/qoder-agent-sdk';
-
 export interface UsageBucketSnapshot {
   readonly used?: number;
   readonly total?: number;
@@ -11,7 +9,6 @@ export interface UsageBucketSnapshot {
 export interface UsageSnapshot {
   readonly plan: string;
   readonly source: 'organization' | 'personal' | 'none';
-  /** Account/plan expiry returned by Qoder; the resource package has no separate expiry field. */
   readonly expiresAt?: number;
   readonly primary?: UsageBucketSnapshot;
   readonly personal?: UsageBucketSnapshot;
@@ -19,22 +16,30 @@ export interface UsageSnapshot {
   readonly sessionCredits?: number;
 }
 
-function finite(value: number | undefined): number | undefined {
-  return value !== undefined && Number.isFinite(value) ? value : undefined;
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function timestampMillis(value: number | undefined): number | undefined {
+function finite(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function timestampMillis(value: unknown): number | undefined {
   const timestamp = finite(value);
   if (timestamp === undefined || timestamp <= 0) {
     return undefined;
   }
-  // Accept both Unix seconds and milliseconds because the SDK type is numeric
-  // and older account endpoints have used both representations.
   return timestamp < 1_000_000_000_000 ? timestamp * 1_000 : timestamp;
 }
 
 function percentage(
-  value: number | undefined,
+  value: unknown,
   used: number | undefined,
   total: number | undefined,
 ): number | undefined {
@@ -45,60 +50,80 @@ function percentage(
   return explicit === undefined ? undefined : Math.max(0, Math.min(100, explicit));
 }
 
-function bucket(
-  value:
-    | {
-        readonly used?: number;
-        readonly total?: number;
-        readonly remaining?: number;
-        readonly percentage?: number;
-        readonly unit?: string;
-      }
-    | undefined,
-  totalOverride?: number,
-): UsageBucketSnapshot | undefined {
-  if (!value) {
+function bucket(value: unknown, totalOverride?: unknown): UsageBucketSnapshot | undefined {
+  if (!isRecord(value)) {
     return undefined;
   }
-  const total = finite(totalOverride ?? value.total);
+  const total = finite(totalOverride ?? value.total ?? value.cap);
   const remaining = finite(value.remaining);
   const used = finite(
-    value.used ??
-      (total !== undefined && remaining !== undefined
-        ? total - remaining
-        : undefined),
+    value.used
+    ?? (total !== undefined && remaining !== undefined ? total - remaining : undefined),
   );
+  const explicitPercentage = finite(value.percentage);
+  const normalizedUnit = stringValue(value.unit) ?? 'credits';
+  if (
+    used === undefined
+    && total === undefined
+    && remaining === undefined
+    && explicitPercentage === undefined
+  ) {
+    return undefined;
+  }
   return {
     used,
     total,
     remaining,
-    percentage: percentage(value.percentage, used, total),
-    unit: value.unit?.trim() || 'credits',
+    percentage: percentage(explicitPercentage, used, total),
+    unit: normalizedUnit,
   };
 }
 
-export function usageSnapshotFromInfo(info: UsageInfo): UsageSnapshot {
-  const personal = bucket(info.userQuota);
-  const organization = bucket(info.orgResourcePackage, info.orgResourcePackage?.cap);
-  const enterprise = info.userType?.toLowerCase().includes('enterprise') === true;
+export function usageSnapshotFromInfo(info: unknown): UsageSnapshot | undefined {
+  if (!isRecord(info)) {
+    return undefined;
+  }
+  const root = isRecord(info.usage) ? info.usage : info;
+  const session = isRecord(info.session) ? info.session : (isRecord(root.session) ? root.session : undefined);
+
+  const personal = bucket(root.userQuota);
+  const organization = bucket(root.orgResourcePackage, isRecord(root.orgResourcePackage) ? root.orgResourcePackage.cap : undefined);
+  let fallbackPrimary: UsageBucketSnapshot | undefined;
+  if (!personal && !organization) {
+    const explicitPercentage = finite(root.totalUsagePercentage);
+    if (explicitPercentage !== undefined) {
+      fallbackPrimary = {
+        percentage: Math.max(0, Math.min(100, explicitPercentage)),
+        unit: 'credits',
+      };
+    }
+  }
+
+  const primaryCandidate = personal ?? organization ?? fallbackPrimary;
+  if (!primaryCandidate) {
+    return undefined;
+  }
+
+  const userType = stringValue(root.userType);
+  const enterprise = userType?.toLowerCase().includes('enterprise') === true;
   const hasOrganizationTotal = (organization?.total ?? 0) > 0;
   const hasPersonalTotal = (personal?.total ?? 0) > 0;
   const useOrganization = Boolean(
     organization && (enterprise || (hasOrganizationTotal && !hasPersonalTotal)),
   );
-  const primary = useOrganization ? organization : personal ?? organization;
+  const primary = useOrganization ? organization : (personal ?? organization ?? fallbackPrimary);
 
   return {
-    plan: info.userType ?? 'unknown',
+    plan: userType ?? stringValue(root.usageType) ?? 'unknown',
     source: primary === organization && organization
       ? 'organization'
       : primary === personal && personal
         ? 'personal'
         : 'none',
-    expiresAt: timestampMillis(info.expiresAt),
+    expiresAt: timestampMillis(root.expiresAt),
     primary,
     personal,
     organization,
-    sessionCredits: finite(info.session?.total_credits),
+    sessionCredits: finite(session?.total_credits),
   };
 }

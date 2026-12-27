@@ -1,99 +1,40 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { bundleExtension } from './bundle.mjs';
 
 const require = createRequire(import.meta.url);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-// The SDK spawns its bundled worker from dist/_worker at runtime (entrypoint,
-// builtin/, vendor/, node_modules/ and runtime-info.json). Keep the
-// .vscodeignore re-include for that directory: without it the VSIX omits the
-// worker runtime and Qoder requests cannot start.
-const WORKER_RUNTIME_INFO = join(
-  'node_modules', '@qoder-ai', 'qoder-agent-sdk', 'dist', '_worker', 'runtime-info.json',
-);
 
-export function parseEmittedFiles(output) {
-  const files = output.split(/\r?\n/)
-    .filter(line => line.startsWith('TSFILE: '))
-    .map(line => line.slice('TSFILE: '.length));
-  if (files.length === 0) throw new Error('TypeScript emitted no files.');
-  return files;
-}
+export const MAX_VSIX_BYTES = 2 * 1024 * 1024;
+export const TARGET_VSIX_BYTES = 500 * 1024;
 
-export function makePackageIgnore(baseIgnore, emittedFiles, projectRoot) {
+export function makePackageIgnore(baseIgnore) {
   if (/^\s*!out(?:\/|\s|$)/m.test(baseIgnore)) {
     throw new Error('Do not re-include out/ in .vscodeignore; its contents are generated during packaging.');
   }
-  const relativeFiles = emittedFiles.map(file => {
-    const path = relative(projectRoot, file).split(sep).join('/');
-    if (!path.startsWith('out/') || /[\r\n]/.test(path)) {
-      throw new Error(`Emitted file outside out/ or invalid path: ${path}`);
-    }
-    return path;
-  });
-  const includes = relativeFiles
-    .filter(path => !/\.js\.map$/i.test(path))
-    .map(path => `!${path.replace(/[?*()[\]\\{}]/g, '\\$&')}`);
-  const lines = ['out/**', ...includes, 'out/**/*.js.map'];
+  if (/^\s*!node_modules(?:\/|\s|$)/m.test(baseIgnore)) {
+    throw new Error('Do not re-include node_modules/ in .vscodeignore; the extension is bundled into out/extension.js.');
+  }
+  const lines = ['out/**', '!out/extension.js', 'out/**/*.js.map'];
   const separator = baseIgnore.endsWith('\n') || !baseIgnore ? '' : '\n';
   return `${baseIgnore}${separator}${lines.join('\n')}\n`;
 }
 
-export function readWorkerRuntimeInfo(projectRoot = root) {
-  const infoPath = join(projectRoot, WORKER_RUNTIME_INFO);
-  if (!existsSync(infoPath)) return null;
-  let parsed;
-  try {
-    parsed = JSON.parse(readFileSync(infoPath, 'utf8'));
-  } catch (error) {
-    throw new Error(`Cannot read Qoder worker runtime metadata at ${infoPath}: ${error.message}`);
-  }
-  return {
-    path: infoPath,
-    version: typeof parsed.version === 'string' ? parsed.version : 'unknown',
-    target: typeof parsed.target === 'string' ? parsed.target : undefined,
-  };
-}
-
-export function resolveTargetSelection(args, env = process.env) {
-  const selected = [];
-  let fromArgs = false;
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === '--target' || arg === '-t') {
-      fromArgs = true;
-      const value = args[index + 1];
-      if (!value || value.startsWith('-')) {
-        throw new Error(`${arg} requires a VS Code target value.`);
-      }
-      selected.push(value);
-      index += 1;
-    } else if (arg.startsWith('--target=')) {
-      fromArgs = true;
-      const value = arg.slice('--target='.length);
-      if (!value) throw new Error('--target requires a VS Code target value.');
-      selected.push(value);
+export function rejectTargetSelection(args, env = process.env) {
+  for (const arg of args) {
+    if (arg === '--target' || arg === '-t' || arg.startsWith('--target=')) {
+      throw new Error(
+        'This extension is a universal VSIX with no platform-specific runtime; do not pass --target.',
+      );
     }
   }
-  const envTarget = env.VSIX_TARGET?.trim();
-  if (envTarget) selected.push(envTarget);
-  const unique = [...new Set(selected)];
-  if (unique.length > 1) {
-    throw new Error(`Conflicting VSIX targets: ${unique.join(', ')}. Pass only one of --target or VSIX_TARGET.`);
-  }
-  return { target: unique[0], fromArgs, fromEnv: Boolean(envTarget) };
-}
-
-export function assertTargetMatchesRuntime(target, runtimeInfo) {
-  if (!target || !runtimeInfo?.target) return;
-  if (target !== runtimeInfo.target) {
-    const version = runtimeInfo.version ? ` (worker runtime ${runtimeInfo.version})` : '';
+  if (env.VSIX_TARGET?.trim()) {
     throw new Error(
-      `VSIX target "${target}" does not match the bundled Qoder worker runtime target "${runtimeInfo.target}"${version}. ` +
-      `The worker runtime is platform-specific; install dependencies on a ${target} host, or omit --target to build for ${runtimeInfo.target}.`,
+      'VSIX_TARGET is no longer supported; this extension is a universal VSIX with no platform-specific runtime.',
     );
   }
 }
@@ -115,11 +56,10 @@ function optionValue(args, longName, shortName) {
   return undefined;
 }
 
-export function resolveVsixOutputPath(projectRoot, manifest, args, target) {
+export function resolveVsixOutputPath(projectRoot, manifest, args = []) {
   const out = optionValue(args, '--out', '-o');
   if (out) return resolve(projectRoot, out);
-  const platform = target ? `${target}-` : '';
-  return join(projectRoot, `${manifest.name}-${platform}${manifest.version}.vsix`);
+  return join(projectRoot, `${manifest.name}-${manifest.version}.vsix`);
 }
 
 export function listZipEntries(vsixPath) {
@@ -171,20 +111,44 @@ export function listZipEntries(vsixPath) {
   return entries;
 }
 
-function normalizedArchivePath(entry) {
+export function normalizedArchivePath(entry) {
   return entry.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^extension\//, '');
 }
 
 export function findForbiddenArchiveEntries(entries) {
-  return entries.filter(entry => {
+  return entries.filter((entry) => {
     const normalized = normalizedArchivePath(entry);
     return normalized === '.playwright-mcp'
       || normalized.startsWith('.playwright-mcp/')
       || normalized === 'docs'
       || normalized.startsWith('docs/')
       || normalized === 'README.en.md'
+      || normalized === 'node_modules'
+      || normalized.startsWith('node_modules/')
       || /\.map$/i.test(normalized);
   });
+}
+
+export function assertVsixSize(sizeBytes) {
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    throw new Error(`Invalid VSIX size: ${sizeBytes}`);
+  }
+  if (sizeBytes >= MAX_VSIX_BYTES) {
+    throw new Error(
+      `VSIX is too large: ${(sizeBytes / 1024).toFixed(1)} KB (limit ${(MAX_VSIX_BYTES / 1024).toFixed(0)} KB).`,
+    );
+  }
+}
+
+export function findMissingRequiredArchiveEntries(entries) {
+  const normalized = entries.map(normalizedArchivePath);
+  const lower = normalized.map((entry) => entry.toLowerCase());
+  const missing = [];
+  if (!normalized.includes('package.json')) missing.push('extension/package.json');
+  if (!normalized.includes('out/extension.js')) missing.push('extension/out/extension.js');
+  if (!lower.includes('readme.md')) missing.push('extension/readme.md');
+  if (!normalized.some((entry) => entry.startsWith('media/'))) missing.push('extension/media/**');
+  return missing;
 }
 
 export function assertVsixArchiveHygiene(vsixPath) {
@@ -195,87 +159,95 @@ export function assertVsixArchiveHygiene(vsixPath) {
     const suffix = forbidden.length > 8 ? `, ... (${forbidden.length} total)` : '';
     throw new Error(`VSIX contains disallowed files: ${preview}${suffix}`);
   }
+  const missing = findMissingRequiredArchiveEntries(entries);
+  if (missing.length > 0) {
+    throw new Error(`VSIX is missing required entries: ${missing.join(', ')}`);
+  }
   return entries;
 }
 
-function displayPath(path) {
-  const relativePath = relative(root, path);
-  return relativePath && !relativePath.startsWith('..') ? relativePath : path;
+function displayPath(targetPath) {
+  const relativePath = relative(root, targetPath);
+  return relativePath && !relativePath.startsWith('..') ? relativePath : targetPath;
 }
 
-function main() {
+function runChecked(command, args, options) {
+  const result = spawnSync(command, args, options);
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`Command failed (${result.status}): ${command} ${args.join(' ')}`);
+  }
+  return result;
+}
+
+async function main() {
   const args = process.argv.slice(2);
-  if (args.some(arg => arg === '--ignoreFile' || arg.startsWith('--ignoreFile='))) {
+  if (args.some((arg) => arg === '--ignoreFile' || arg.startsWith('--ignoreFile='))) {
     throw new Error('Use .vscodeignore instead of --ignoreFile when running npm run package.');
   }
+  rejectTargetSelection(args, process.env);
 
-  const runtimeInfo = readWorkerRuntimeInfo(root);
-  const targetSelection = resolveTargetSelection(args, process.env);
-  if (targetSelection.target && runtimeInfo?.target) {
-    assertTargetMatchesRuntime(targetSelection.target, runtimeInfo);
-  } else if (targetSelection.target) {
-    console.warn(`[package] Warning: bundled worker runtime metadata not found at ${WORKER_RUNTIME_INFO}; cannot verify VSIX target ${targetSelection.target}.`);
-  }
-  const runtimeLabel = runtimeInfo
-    ? `${runtimeInfo.version} (${runtimeInfo.target ?? 'unknown target'})`
-    : 'not found';
-  console.log(`[package] Bundled Qoder worker runtime: ${runtimeLabel}`);
-  if (targetSelection.target) {
-    console.log(`[package] VSIX target: ${targetSelection.target}${runtimeInfo?.target ? ' (matches bundled worker runtime)' : ''}`);
-  } else {
-    console.log('[package] VSIX target: unspecified (bundled worker runtime is still platform-specific to this host)');
-  }
-
-  const compile = spawnSync(process.execPath, [require.resolve('typescript/bin/tsc'), '-p', './', '--listEmittedFiles'], {
-    cwd: root, encoding: 'utf8', stdio: ['inherit', 'pipe', 'inherit'],
+  console.log('[package] Type-checking with tsc --noEmit...');
+  runChecked(process.execPath, [require.resolve('typescript/bin/tsc'), '--noEmit'], {
+    cwd: root,
+    stdio: 'inherit',
   });
-  if (compile.error) throw compile.error;
-  if (compile.status !== 0) {
-    process.stdout.write(compile.stdout);
-    return compile.status ?? 1;
-  }
-  const diagnostics = compile.stdout.split(/\r?\n/).filter(line => line && !line.startsWith('TSFILE: '));
-  if (diagnostics.length) process.stdout.write(`${diagnostics.join('\n')}\n`);
-  const files = parseEmittedFiles(compile.stdout);
-  const ignore = makePackageIgnore(readFileSync(join(root, '.vscodeignore'), 'utf8'), files, root);
-  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-  const vsixPath = resolveVsixOutputPath(root, manifest, args, targetSelection.target);
 
+  console.log('[package] Bundling src/extension.ts with esbuild...');
+  const bundleResult = await bundleExtension({
+    outfile: join(root, 'out', 'extension.js'),
+    minify: true,
+    logLevel: 'warning',
+  });
+  for (const warning of bundleResult.warnings ?? []) {
+    console.warn(`[package] esbuild warning: ${warning.text}`);
+  }
+
+  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const vsixPath = resolveVsixOutputPath(root, manifest, args);
+  const ignore = makePackageIgnore(readFileSync(join(root, '.vscodeignore'), 'utf8'));
   const tempDir = mkdtempSync(join(tmpdir(), 'qoder-package-'));
   const ignorePath = join(tempDir, '.vscodeignore');
   try {
     writeFileSync(ignorePath, ignore);
     const vsceDir = dirname(require.resolve('@vscode/vsce/package.json'));
-    const vsceArgs = [...args];
-    if (targetSelection.target && !targetSelection.fromArgs) {
-      vsceArgs.push('--target', targetSelection.target);
-    }
-    vsceArgs.push('--ignoreFile', ignorePath);
-    const result = spawnSync(process.execPath,
-      [join(vsceDir, 'vsce'), 'package', '--no-yarn', '--dependencies', ...vsceArgs],
-      { cwd: root, stdio: 'inherit' });
-    if (result.error) throw result.error;
-    if (result.status !== 0) return result.status ?? 1;
-
+    const vsceArgs = [
+      join(vsceDir, 'vsce'),
+      'package',
+      '--no-yarn',
+      '--no-dependencies',
+      '--ignoreFile',
+      ignorePath,
+      ...args,
+    ];
+    runChecked(process.execPath, vsceArgs, { cwd: root, stdio: 'inherit' });
     if (!existsSync(vsixPath)) {
       throw new Error(`VSIX was not created at expected path ${vsixPath}.`);
     }
-    const sizeMb = (statSync(vsixPath).size / (1024 * 1024)).toFixed(2);
+    const sizeBytes = statSync(vsixPath).size;
+    assertVsixSize(sizeBytes);
     const entries = assertVsixArchiveHygiene(vsixPath);
-    console.log(`[package] VSIX: ${displayPath(vsixPath)} (${sizeMb} MB, ${entries.length} entries)`);
-    console.log('[package] Archive check passed: no .playwright-mcp/, docs/, README.en.md, or sourcemaps.');
+    const sizeKb = (sizeBytes / 1024).toFixed(1);
+    console.log(`[package] VSIX: ${displayPath(vsixPath)} (${sizeKb} KB, ${entries.length} entries)`);
+    console.log('[package] Archive check passed: universal bundle, no node_modules/, .playwright-mcp/, docs/, README.en.md, or sourcemaps.');
+    if (sizeBytes > TARGET_VSIX_BYTES) {
+      console.warn(`[package] Warning: VSIX is ${sizeKb} KB (soft target ${(TARGET_VSIX_BYTES / 1024).toFixed(0)} KB).`);
+    }
     return 0;
   } finally {
-    try { unlinkSync(ignorePath); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    rmdirSync(tempDir);
+    try {
+      rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // Temporary ignore cleanup must not hide packaging results.
+    }
   }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    process.exitCode = main();
-  } catch (error) {
-    console.error(`Packaging failed: ${error.message}`);
+  main().then((status) => {
+    process.exitCode = status;
+  }).catch((error) => {
+    console.error(`Packaging failed: ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;
-  }
+  });
 }

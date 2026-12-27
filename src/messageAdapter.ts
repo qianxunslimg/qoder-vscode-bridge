@@ -1,7 +1,5 @@
 import * as vscode from 'vscode';
-import type { SDKUserMessage } from '@qoder-ai/qoder-agent-sdk';
 import { compactPromptEntries, type PromptEntry } from './promptPolicy.js';
-import { todoPromptContext } from './todoSync.js';
 import {
   imageDataFromUnknown,
   isHiddenReasoningPart,
@@ -11,10 +9,20 @@ import {
   type ReferenceRenderOptions,
 } from './referenceAdapter.js';
 
-export type QoderPromptInput = string | AsyncIterable<SDKUserMessage>;
+export interface QoderUserMessage {
+  readonly type: 'user';
+  readonly message: {
+    readonly role: 'user';
+    readonly content: readonly QoderContentBlock[];
+  };
+  readonly parent_tool_use_id: null;
+}
+
+export type QoderPromptInput = string | AsyncIterable<QoderUserMessage>;
 
 export interface PromptRenderOptions extends ReferenceRenderOptions {
   readonly maxPromptChars?: number;
+  readonly workspacePath?: string;
 }
 
 interface QoderImageContentBlock {
@@ -301,12 +309,12 @@ export function messagesToPrompt(
     'You are Qoder, responding through a VS Code language model provider.',
     'Answer greetings and ordinary conversation directly without inspecting the workspace.',
     'For coding tasks, use the current workspace and its tools only when needed. After making changes, concisely report what changed and how it was validated.',
+    options.workspacePath ? `Current workspace folder: ${options.workspacePath}` : '',
     'When the prompt contains [Attached file reference], inspect the supplied path or URI before answering if the file is relevant. When [Selected content] is present, treat it as the user-selected range and do not replace it with a workspace-wide search.',
     'When [Active editor file] or [Active editor selection] is present, treat it as the current user reference. Do not describe older image attachments as the current reference when this section is available.',
     '',
     activeEditorReference && !hasExplicitReference ? activeEditorReference : '',
     transcript,
-    todoPromptContext(messages),
     toolContext,
   ].join('\n');
 
@@ -323,7 +331,7 @@ export function messagesToPrompt(
     content.push(image);
   });
 
-  return (async function* imagePrompt(): AsyncIterable<SDKUserMessage> {
+  return (async function* imagePrompt(): AsyncIterable<QoderUserMessage> {
     yield {
       type: 'user',
       message: {

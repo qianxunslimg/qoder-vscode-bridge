@@ -5,22 +5,22 @@ import { TokenStore } from './tokenStore.js';
 import { QoderControlCenter } from './controlCenter.js';
 import { QoderUsageStatusBar } from './usageStatusBar.js';
 
-function workspaceCwd(): string | undefined {
-  return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-}
-
 export function activate(context: vscode.ExtensionContext): void {
   const tokenStore = new TokenStore(context.secrets);
   const diagnosticOutput = vscode.window.createOutputChannel('Qoder Bridge', { log: true });
   const provider = new QoderModelProvider(tokenStore, (line) => {
     try { diagnosticOutput.info(line); } catch { /* Logging must not interrupt a request. */ }
   });
-  const controlCenter = new QoderControlCenter(context, provider, tokenStore);
+  const controlCenter = new QoderControlCenter(context, provider, tokenStore, {
+    showLog: () => {
+      try { diagnosticOutput.show(true); } catch { /* Showing the log must not throw. */ }
+    },
+  });
   const statusBar = vscode.window.createStatusBarItem(
     vscode.StatusBarAlignment.Right,
     100,
   );
-  const usageStatus = new QoderUsageStatusBar(statusBar, provider, tokenStore, workspaceCwd);
+  const usageStatus = new QoderUsageStatusBar(statusBar, provider);
   usageStatus.start();
 
   registerQoderReadFileTool(context);
@@ -64,7 +64,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const resetAccountViews = (): void => {
     refreshCatalog();
     controlCenter.accountChanged();
-    void usageStatus.reset().catch(() => undefined);
+    provider.resetCredits();
+    usageStatus.reset();
   };
 
   registerCommand('qoderBridge.openControlCenter', () => {
@@ -114,48 +115,29 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   registerCommand('qoderBridge.showUsage', async () => {
-    const pat = await tokenStore.get();
-    const cwd = workspaceCwd();
-    if (!pat) {
-      void vscode.window.showWarningMessage(
-        'Configure a Qoder PAT before checking usage.',
-      );
-      return;
-    }
-    if (!cwd) {
-      void vscode.window.showWarningMessage(
-        'Open a workspace folder before checking Qoder usage.',
-      );
-      return;
-    }
-
-    try {
-      const usage = await provider.fetchUsage(pat, cwd);
-      if (!usage) {
-        void vscode.window.showWarningMessage(
-          'Qoder did not return usage information for this session.',
-        );
-        return;
-      }
-      const plan = usage.userType ?? 'unknown';
-      const remaining = usage.userQuota?.remaining;
-      const total = usage.userQuota?.total;
-      const unit = usage.userQuota?.unit ?? 'Credits';
-      const org = usage.orgResourcePackage?.remaining;
-      const orgText = org === undefined ? '' : ` Organization remaining: ${org}.`;
-      void vscode.window.showInformationMessage(
-        `Qoder ${plan}: ${remaining ?? '?'} / ${total ?? '?'} ${unit} remaining.${orgText}`,
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      void vscode.window.showErrorMessage(`Qoder usage check failed: ${message}`);
-    }
+    await controlCenter.showLoginStatus();
   });
 
   disposables.push(tokenStore.onDidChange(resetAccountViews));
   if (typeof vscode.workspace.onDidChangeWorkspaceFolders === 'function') {
     disposables.push(
       vscode.workspace.onDidChangeWorkspaceFolders(resetAccountViews),
+    );
+  }
+  if (typeof vscode.workspace.onDidChangeConfiguration === 'function') {
+    disposables.push(
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration('qoderBridge.modelOverrides')
+          || event.affectsConfiguration('qoderBridge.maxNativeTools')) {
+          provider.notifyConfigurationChanged();
+        }
+        if (event.affectsConfiguration('qoderBridge.cliPath')) {
+          refreshCatalog();
+        }
+        if (event.affectsConfiguration('qoderBridge')) {
+          controlCenter.settingsChanged();
+        }
+      }),
     );
   }
 

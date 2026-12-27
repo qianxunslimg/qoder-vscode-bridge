@@ -1,18 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync, existsSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, mkdtempSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
-import '../scripts/vscode-mock-require.cjs';
+import { tmpdir } from 'node:os';
+import { bundleExtension } from '../scripts/bundle.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const vscode = createRequire(import.meta.url)('vscode');
-let panel;
-vscode.ViewColumn = { One: 1 };
-vscode.Uri = { joinPath: (base, ...parts) => ({ fsPath: join(base.fsPath, ...parts) }) };
-vscode.window = { createWebviewPanel: () => panel };
-const { QoderControlCenter } = await import('../out/controlCenter.js');
 
 test('the Marketplace manifest points to a 256px PNG icon', () => {
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
@@ -39,22 +33,73 @@ test('the Marketplace and tab icons share a simple vector identity', () => {
   assert.equal(new Set(marks).size, 1);
 });
 
-test('the control center tab uses existing light and dark icons', async () => {
-  panel = {
-    webview: { html: '', async postMessage() {}, onDidReceiveMessage() {} },
-    onDidDispose() {}, dispose() {},
-  };
-  const center = new QoderControlCenter(
-    { subscriptions: [], extensionUri: { fsPath: root } },
-    { async getCatalogSnapshot() { return { models: [], loadedFromQoder: false }; } },
-    { async get() {} },
-  );
-  center.open();
-  assert.ok(existsSync(panel.iconPath.light.fsPath));
-  assert.ok(existsSync(panel.iconPath.dark.fsPath));
-  assert.notEqual(panel.iconPath.light.fsPath, panel.iconPath.dark.fsPath);
-  assert.match(panel.webview.html, /--vscode-editor-background/);
-  assert.match(panel.webview.html, /vscode-high-contrast-light/);
-  await new Promise(resolve => setImmediate(resolve));
-  center.dispose();
+test('manifest targets native VS Code chat through qodercli without runtime dependencies', () => {
+  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  assert.equal(manifest.name, 'qoder-vscode-bridge');
+  assert.equal(manifest.version, '1.0.6');
+  assert.equal(manifest.engines.vscode, '>=1.106.0');
+  assert.equal(manifest.main, './out/extension.js');
+  assert.equal(manifest.dependencies, undefined);
+  assert.equal(manifest.devDependencies['@types/vscode'], '1.106.0');
+  assert.equal(manifest.devDependencies['@qoder-ai/qoder-agent-sdk'], undefined);
+  assert.equal(manifest.devDependencies.zod, undefined);
+  assert.ok(manifest.devDependencies.esbuild);
+  assert.equal(manifest.contributes.languageModelChatProviders[0].vendor, 'qoder');
+  const tools = manifest.contributes.languageModelTools.map((tool) => tool.name);
+  assert.deepEqual(tools, ['qoder_read_file']);
+  const commands = manifest.contributes.commands.map((command) => command.command);
+  for (const command of [
+    'qoderBridge.setPat',
+    'qoderBridge.clearPat',
+    'qoderBridge.refreshModels',
+    'qoderBridge.showUsage',
+    'qoderBridge.openControlCenter',
+  ]) {
+    assert.ok(commands.includes(command), `missing command ${command}`);
+  }
+  const properties = manifest.contributes.configuration.properties;
+  for (const key of [
+    'qoderBridge.cliPath',
+    'qoderBridge.modelOverrides',
+    'qoderBridge.includePartialMessages',
+    'qoderBridge.nativeToolLoop',
+    'qoderBridge.nativeToolResultTimeoutMs',
+    'qoderBridge.sdkIdleTimeoutMs',
+    'qoderBridge.debugLogging',
+    'qoderBridge.maxNativeTools',
+    'qoderBridge.maxInlineReferenceChars',
+  ]) {
+    assert.ok(properties[key], `missing configuration ${key}`);
+  }
+  assert.equal(properties['qoderBridge.maxTurns'], undefined);
+  assert.equal(properties['qoderBridge.showActivity'], undefined);
+  for (const script of ['compile', 'check', 'bundle', 'test', 'validate', 'smoke', 'package']) {
+    assert.ok(manifest.scripts[script], `missing script ${script}`);
+  }
+});
+
+test('lockfile and sources no longer reference the Qoder Agent SDK or zod', () => {
+  const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
+  const packages = Object.keys(lock.packages ?? {});
+  assert.equal(packages.some((name) => name.includes('@qoder-ai/qoder-agent-sdk')), false);
+  assert.equal(packages.some((name) => /(^|\/)zod$/.test(name)), false);
+  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  assert.equal(manifest.dependencies, undefined);
+});
+
+test('esbuild bundles the extension into a small single-file CJS artifact without sourcemaps', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qoder-bundle-test-'));
+  const outfile = join(dir, 'extension.js');
+  try {
+    await bundleExtension({ outfile, minify: true, logLevel: 'silent' });
+    assert.ok(existsSync(outfile));
+    const size = statSync(outfile).size;
+    assert.ok(size > 0 && size < 1024 * 1024, `unexpected bundle size ${size}`);
+    const bundle = readFileSync(outfile, 'utf8');
+    assert.match(bundle, /require\(["']vscode["']\)/);
+    assert.doesNotMatch(bundle, /qoder-agent-sdk/);
+    assert.equal(existsSync(`${outfile}.map`), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

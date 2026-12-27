@@ -1,70 +1,14 @@
 import * as vscode from 'vscode';
-import { DEFAULT_MAX_INLINE_REFERENCE_CHARS } from './referenceAdapter.js';
 import { DEFAULT_SDK_IDLE_TIMEOUT_MS } from './sdkIdleTimeout.js';
 
-export { DEFAULT_SDK_IDLE_TIMEOUT_MS } from './sdkIdleTimeout.js';
+export { DEFAULT_SDK_IDLE_TIMEOUT_MS };
 
-export type ReasoningEffort =
-  | 'auto'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'off';
+export const DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS = 300_000;
+export const DEFAULT_MAX_NATIVE_TOOLS = 128;
+export const DEFAULT_MAX_INLINE_REFERENCE_CHARS = 24_000;
 
-export interface ModelOverride {
-  readonly contextWindow?: number;
-  readonly reasoningEffort?: ReasoningEffort;
-}
-
-export interface BridgeConfig {
-  readonly modelOverrides: Readonly<Record<string, ModelOverride>>;
-  readonly maxTurns: number;
-  readonly includePartialMessages: boolean;
-  readonly showActivity: boolean;
-  readonly nativeToolLoop: boolean;
-  readonly nativeToolResultTimeoutMs: number;
-  readonly sdkIdleTimeoutMs: number;
-  readonly debugLogging: boolean;
-  readonly maxNativeTools: number;
-  readonly maxInlineReferenceChars: number;
-}
-
-export const DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS = 5 * 60 * 1000;
-export const MIN_NATIVE_TOOL_RESULT_TIMEOUT_MS = 5 * 1000;
-export const MAX_NATIVE_TOOL_RESULT_TIMEOUT_MS = 30 * 60 * 1000;
-export const MIN_SDK_IDLE_TIMEOUT_MS = 30 * 1000;
-export const MAX_SDK_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
-export const DEFAULT_MAX_TURNS = 100;
-export const MIN_MAX_TURNS = 1;
-export const MAX_MAX_TURNS = 100;
-export const MIN_MAX_NATIVE_TOOLS = 8;
-export const MAX_MAX_NATIVE_TOOLS = 128;
-/**
- * Current VS Code / Copilot Chat hosts expose about 91 language model tools.
- * Keeping the default at that count preserves the complete host tool set;
- * hosts with more tools are truncated safely and reported by the provider.
- */
-export const DEFAULT_MAX_NATIVE_TOOLS = 91;
-export const MIN_MAX_INLINE_REFERENCE_CHARS = 0;
-export const MAX_MAX_INLINE_REFERENCE_CHARS = 100_000;
-
-function clampConfigNumber(
-  value: unknown,
-  fallback: number,
-  min: number,
-  max: number,
-  integer = false,
-): number {
-  const finite = typeof value === 'number' && Number.isFinite(value)
-    ? value
-    : fallback;
-  const clamped = Math.max(min, Math.min(max, finite));
-  return integer ? Math.floor(clamped) : clamped;
-}
-
-const REASONING_EFFORTS: readonly ReasoningEffort[] = [
+export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'off';
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = [
   'auto',
   'low',
   'medium',
@@ -74,101 +18,119 @@ const REASONING_EFFORTS: readonly ReasoningEffort[] = [
   'off',
 ];
 
-function readModelOverrides(value: unknown): Readonly<Record<string, ModelOverride>> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return {};
-  }
-  const overrides: Record<string, ModelOverride> = {};
-  for (const [modelId, raw] of Object.entries(value)) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      continue;
+export type ContextWindowPolicy = 'maximum' | 'default';
+
+export interface ModelOverride {
+  readonly contextWindow?: number;
+  readonly contextWindowPolicy?: ContextWindowPolicy;
+  readonly reasoningEffort?: ReasoningEffort;
+}
+
+export type ModelOverrides = Readonly<Record<string, ModelOverride>>;
+
+export interface BridgeConfig {
+  readonly cliPath: string;
+  readonly modelOverrides: ModelOverrides;
+  readonly includePartialMessages: boolean;
+  readonly nativeToolLoop: boolean;
+  readonly nativeToolResultTimeoutMs: number;
+  readonly sdkIdleTimeoutMs: number;
+  readonly debugLogging: boolean;
+  readonly maxNativeTools: number;
+  readonly maxInlineReferenceChars: number;
+}
+
+const SECTION = 'qoderBridge';
+
+function boundedNumber(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+function booleanValue(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function readModelOverrides(value: unknown): ModelOverrides {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const result: Record<string, ModelOverride> = {};
+  for (const [rawModelId, rawOverride] of Object.entries(value as Record<string, unknown>)) {
+    const modelId = rawModelId.trim();
+    if (!modelId) continue;
+    if (!rawOverride || typeof rawOverride !== 'object' || Array.isArray(rawOverride)) continue;
+    const override = rawOverride as Record<string, unknown>;
+    const parsed: {
+      contextWindow?: number;
+      contextWindowPolicy?: ContextWindowPolicy;
+      reasoningEffort?: ReasoningEffort;
+    } = {};
+    if (
+      typeof override.contextWindow === 'number'
+      && Number.isFinite(override.contextWindow)
+      && override.contextWindow >= 1_024
+      && override.contextWindow <= 10_000_000
+    ) {
+      parsed.contextWindow = Math.floor(override.contextWindow);
     }
-    const candidate = raw as Record<string, unknown>;
-    const contextWindow = candidate.contextWindow;
-    const reasoningEffort = candidate.reasoningEffort;
-    const normalizedContext = typeof contextWindow === 'number' &&
-      Number.isFinite(contextWindow) && contextWindow > 0
-      ? Math.floor(contextWindow)
-      : undefined;
-    const normalizedEffort = typeof reasoningEffort === 'string' &&
-      REASONING_EFFORTS.includes(reasoningEffort as ReasoningEffort)
-      ? (reasoningEffort as ReasoningEffort)
-      : undefined;
-    if (normalizedContext !== undefined || normalizedEffort !== undefined) {
-      overrides[modelId] = {
-        ...(normalizedContext !== undefined
-          ? { contextWindow: normalizedContext }
-          : {}),
-        ...(normalizedEffort !== undefined
-          ? { reasoningEffort: normalizedEffort }
-          : {}),
-      };
+    if (
+      override.contextWindowPolicy === 'maximum'
+      || override.contextWindowPolicy === 'default'
+    ) {
+      parsed.contextWindowPolicy = override.contextWindowPolicy;
+    }
+    if (
+      typeof override.reasoningEffort === 'string'
+      && (REASONING_EFFORTS as readonly string[]).includes(override.reasoningEffort)
+    ) {
+      parsed.reasoningEffort = override.reasoningEffort as ReasoningEffort;
+    }
+    if (Object.keys(parsed).length > 0) {
+      result[modelId] = parsed;
     }
   }
-  return overrides;
+  return result;
 }
 
 export function readConfig(): BridgeConfig {
-  const configuration = vscode.workspace.getConfiguration('qoderBridge');
-  const modelOverrides = readModelOverrides(
-    configuration.get<unknown>('modelOverrides', {}),
-  );
-  const maxTurns = clampConfigNumber(
-    configuration.get<number>('maxTurns', DEFAULT_MAX_TURNS),
-    DEFAULT_MAX_TURNS,
-    MIN_MAX_TURNS,
-    MAX_MAX_TURNS,
-    true,
-  );
-  const maxNativeTools = clampConfigNumber(
-    configuration.get<number>('maxNativeTools', DEFAULT_MAX_NATIVE_TOOLS),
-    DEFAULT_MAX_NATIVE_TOOLS,
-    MIN_MAX_NATIVE_TOOLS,
-    MAX_MAX_NATIVE_TOOLS,
-    true,
-  );
-  const nativeToolResultTimeoutMs = clampConfigNumber(
-    configuration.get<number>(
-      'nativeToolResultTimeoutMs',
-      DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
-    ),
-    DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
-    MIN_NATIVE_TOOL_RESULT_TIMEOUT_MS,
-    MAX_NATIVE_TOOL_RESULT_TIMEOUT_MS,
-  );
-  const sdkIdleTimeoutMs = clampConfigNumber(
-    configuration.get<number>(
-      'sdkIdleTimeoutMs',
-      DEFAULT_SDK_IDLE_TIMEOUT_MS,
-    ),
-    DEFAULT_SDK_IDLE_TIMEOUT_MS,
-    MIN_SDK_IDLE_TIMEOUT_MS,
-    MAX_SDK_IDLE_TIMEOUT_MS,
-  );
-  const maxInlineReferenceChars = clampConfigNumber(
-    configuration.get<number>(
-      'maxInlineReferenceChars',
-      DEFAULT_MAX_INLINE_REFERENCE_CHARS,
-    ),
-    DEFAULT_MAX_INLINE_REFERENCE_CHARS,
-    MIN_MAX_INLINE_REFERENCE_CHARS,
-    MAX_MAX_INLINE_REFERENCE_CHARS,
-    true,
-  );
-
+  const config = vscode.workspace.getConfiguration(SECTION);
   return {
-    modelOverrides,
-    maxTurns,
-    includePartialMessages: configuration.get<boolean>(
-      'includePartialMessages',
-      true,
+    cliPath: stringValue(config.get('cliPath', '')),
+    modelOverrides: readModelOverrides(config.get('modelOverrides', {})),
+    includePartialMessages: booleanValue(config.get('includePartialMessages', true), true),
+    nativeToolLoop: booleanValue(config.get('nativeToolLoop', true), true),
+    nativeToolResultTimeoutMs: boundedNumber(
+      config.get('nativeToolResultTimeoutMs', DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS),
+      DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
+      5_000,
+      1_800_000,
     ),
-    showActivity: configuration.get<boolean>('showActivity', true),
-    nativeToolLoop: configuration.get<boolean>('nativeToolLoop', true),
-    nativeToolResultTimeoutMs,
-    sdkIdleTimeoutMs,
-    debugLogging: configuration.get<boolean>('debugLogging', true),
-    maxNativeTools,
-    maxInlineReferenceChars,
+    sdkIdleTimeoutMs: boundedNumber(
+      config.get('sdkIdleTimeoutMs', DEFAULT_SDK_IDLE_TIMEOUT_MS),
+      DEFAULT_SDK_IDLE_TIMEOUT_MS,
+      30_000,
+      1_800_000,
+    ),
+    debugLogging: booleanValue(config.get('debugLogging', true), true),
+    maxNativeTools: boundedNumber(
+      config.get('maxNativeTools', DEFAULT_MAX_NATIVE_TOOLS),
+      DEFAULT_MAX_NATIVE_TOOLS,
+      8,
+      128,
+    ),
+    maxInlineReferenceChars: boundedNumber(
+      config.get('maxInlineReferenceChars', DEFAULT_MAX_INLINE_REFERENCE_CHARS),
+      DEFAULT_MAX_INLINE_REFERENCE_CHARS,
+      0,
+      100_000,
+    ),
   };
 }
