@@ -10,49 +10,86 @@ export interface TodoItem {
 type TodoList = readonly TodoItem[];
 type SyncPhase = 'restore' | 'finish';
 const SYNC_PREFIX = 'qoder-todo-sync-';
+const MAX_TODO_PROMPT_CHARS = 12_000;
+const MAX_HOST_TODO_CONTEXT_CHARS = 32_000;
+const MAX_HOST_TODO_BODY_CHARS = 20_000;
+const SYNC_CALL_ID_PATTERN =
+  /^qoder-todo-sync-(restore|finish)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:__vscode-\d+)?$/i;
 
 function readTodoList(input: unknown): TodoList | undefined {
-  if (!input || typeof input !== 'object') return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
   const list = (input as { todoList?: unknown }).todoList;
   if (!Array.isArray(list) || list.length > 100) return undefined;
   const ids = new Set<number>();
   const todos: TodoItem[] = [];
   for (const item of list) {
-    if (!item || !Number.isSafeInteger(item.id) || item.id < 1 || ids.has(item.id) ||
-        typeof item.title !== 'string' || !item.title.trim() || item.title.length > 1_000 || /[\r\n]/.test(item.title) ||
-        !['not-started', 'in-progress', 'completed'].includes(item.status)) return undefined;
-    ids.add(item.id);
-    todos.push({ id: item.id, title: item.title, status: item.status });
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
+    const candidate = item as { id?: unknown; title?: unknown; status?: unknown };
+    if (!Number.isSafeInteger(candidate.id) || (candidate.id as number) < 1 ||
+        ids.has(candidate.id as number)) return undefined;
+    if (typeof candidate.title !== 'string' || !candidate.title.trim() ||
+        candidate.title.length > 1_000 || /[\r\n\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(candidate.title)) {
+      return undefined;
+    }
+    if (candidate.status !== 'not-started' &&
+        candidate.status !== 'in-progress' &&
+        candidate.status !== 'completed') return undefined;
+    ids.add(candidate.id as number);
+    todos.push({
+      id: candidate.id as number,
+      title: candidate.title,
+      status: candidate.status,
+    });
   }
   return todos;
 }
 
 function writeSucceeded(result: vscode.LanguageModelToolResultPart): boolean {
+  if (!Array.isArray(result.content)) return false;
   if (result.content.some((part) => part && typeof part === 'object' &&
       ((part as { isError?: boolean }).isError || (part as { is_error?: boolean }).is_error))) return false;
   return result.content.some((part) => part instanceof vscode.LanguageModelTextPart &&
-    /^Successfully wrote todo list(?:\s|$)/.test(part.value));
+    /^\s*Successfully wrote todo list(?:\s|$)/.test(part.value));
 }
 
 function syncPhase(callId: string): SyncPhase | undefined {
-  const match = callId.match(/^qoder-todo-sync-(restore|finish)-[0-9a-f-]{36}(?:__vscode-\d+)?$/);
+  if (typeof callId !== 'string') return undefined;
+  const match = callId.match(SYNC_CALL_ID_PATTERN);
   return match?.[1] as SyncPhase | undefined;
 }
 
 function hostTodos(text: string): TodoList | undefined {
+  if (typeof text !== 'string' || text.length === 0) return undefined;
   const contextStart = text.indexOf('<context>');
-  const contextEnd = text.indexOf('</context>');
-  const requestStart = text.indexOf('<userRequest>', contextEnd);
-  if (contextStart < 0 || contextEnd < contextStart || requestStart < contextEnd) return undefined;
+  if (contextStart < 0) return undefined;
+  const contextEnd = text.indexOf('</context>', contextStart + '<context>'.length);
+  if (contextEnd < 0) return undefined;
+  const requestStart = text.indexOf('<userRequest>', contextEnd + '</context>'.length);
+  if (requestStart < 0) return undefined;
+  if (contextEnd - contextStart > MAX_HOST_TODO_CONTEXT_CHARS) return undefined;
   const context = text.slice(contextStart, contextEnd);
   const match = context.match(/<todoList>([\s\S]*?)<\/todoList>/);
-  if (!match) return undefined;
-  const rows = [...match[1].matchAll(/^\s*- \[([x\- ])\] (.+)\r?$/gm)];
-  if (rows.length === 0 || rows.length > 100) return undefined;
+  if (!match || match[1].length > MAX_HOST_TODO_BODY_CHARS) return undefined;
+  const rows: Array<{ mark: string; title: string }> = [];
+  for (const rawLine of match[1].split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const row = line.match(/^\s*-\s*\[([xX\- ])\]\s+(.+)$/);
+    if (!row) return undefined;
+    const title = row[2].trim();
+    if (!title || title.length > 1_000) return undefined;
+    rows.push({ mark: row[1], title });
+    if (rows.length > 100) return undefined;
+  }
+  if (rows.length === 0) return undefined;
   return rows.map((row, index) => ({
     id: index + 1,
-    title: row[2].trim(),
-    status: row[1] === 'x' ? 'completed' : row[1] === '-' ? 'in-progress' : 'not-started',
+    title: row.title,
+    status: row.mark === 'x' || row.mark === 'X'
+      ? 'completed'
+      : row.mark === '-'
+        ? 'in-progress'
+        : 'not-started',
   }));
 }
 
@@ -68,7 +105,11 @@ export function inspectTodoState(messages: readonly vscode.LanguageModelChatRequ
   let userIndex = -1;
   let userText = '';
   for (const [index, message] of messages.entries()) {
+    const hasToolResultPart = message.content.some(
+      (part) => part instanceof vscode.LanguageModelToolResultPart,
+    );
     if (message.role === vscode.LanguageModelChatMessageRole.User &&
+        !hasToolResultPart &&
         message.content.some((part) => !(part instanceof vscode.LanguageModelToolResultPart))) {
       userIndex = index;
       userText = message.content.filter((part) => part instanceof vscode.LanguageModelTextPart)
@@ -109,8 +150,26 @@ export function todoPromptContext(messages: readonly vscode.LanguageModelChatReq
   const todos = inspectTodoState(messages).context;
   if (!todos?.length) return '';
   const marks = { completed: 'x', 'in-progress': '-', 'not-started': ' ' };
-  const text = ['[Task state]', ...todos.map((todo) => `- [${marks[todo.status]}] ${todo.title}`)].join('\n');
-  return text.length <= 12_000 ? text : '';
+  const lines = ['[Task state]'];
+  let length = lines[0].length;
+  let omitted = 0;
+  for (const todo of todos) {
+    const line = `- [${marks[todo.status]}] ${todo.title}`;
+    if (length + 1 + line.length > MAX_TODO_PROMPT_CHARS) {
+      omitted += 1;
+      continue;
+    }
+    lines.push(line);
+    length += 1 + line.length;
+  }
+  if (lines.length === 1) return '';
+  if (omitted > 0) {
+    const marker = `… (${omitted} more tasks omitted)`;
+    if (length + 1 + marker.length <= MAX_TODO_PROMPT_CHARS) {
+      lines.push(marker);
+    }
+  }
+  return lines.join('\n');
 }
 
 export function createTodoSyncCall(todos: TodoList, phase: SyncPhase): vscode.LanguageModelToolCallPart {
@@ -123,14 +182,22 @@ export function createTodoSyncCall(todos: TodoList, phase: SyncPhase): vscode.La
 export function todoSyncResult(messages: readonly vscode.LanguageModelChatRequestMessage[]) {
   const last = messages.at(-1);
   if (last?.role !== vscode.LanguageModelChatMessageRole.User) return undefined;
-  for (const part of last.content) {
+  const calls = new Set<string>();
+  for (const message of messages.slice(0, -1)) {
+    for (const part of message.content) {
+      if (part instanceof vscode.LanguageModelToolCallPart &&
+          part.name === 'manage_todo_list' &&
+          readTodoList(part.input) !== undefined) {
+        calls.add(part.callId);
+      }
+    }
+  }
+  for (let index = last.content.length - 1; index >= 0; index -= 1) {
+    const part = last.content[index];
     if (!(part instanceof vscode.LanguageModelToolResultPart)) continue;
     const phase = syncPhase(part.callId);
-    if (!phase) continue;
-    const call = messages.slice(0, -1).flatMap((message) => message.content).find((candidate) =>
-      candidate instanceof vscode.LanguageModelToolCallPart && candidate.callId === part.callId &&
-      candidate.name === 'manage_todo_list' && readTodoList(candidate.input));
-    if (call) return { phase, success: writeSucceeded(part) };
+    if (!phase || !calls.has(part.callId)) continue;
+    return { phase, success: writeSucceeded(part) };
   }
   return undefined;
 }
@@ -141,6 +208,12 @@ export function withoutTodoSync(messages: readonly vscode.LanguageModelChatReque
       !((part instanceof vscode.LanguageModelToolCallPart || part instanceof vscode.LanguageModelToolResultPart) &&
         syncPhase(part.callId)));
     if (content.length === message.content.length) return [message];
-    return content.length ? [{ ...message, content }] : [];
+    if (content.length === 0) return [];
+    return [{
+      ...message,
+      role: message.role,
+      ...(message.name !== undefined ? { name: message.name } : {}),
+      content,
+    } as vscode.LanguageModelChatRequestMessage];
   });
 }

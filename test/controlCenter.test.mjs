@@ -296,3 +296,110 @@ test('an older usage request cannot overwrite a newer refresh', async () => {
   assert.equal(states.at(-1).usage.primary.remaining, 25);
   assert.equal(catalogIndex, 1, 'a usage-only refresh must not restart the catalog request');
 });
+
+test('webview CSP locks down base-uri and form-action', () => {
+  const center = new QoderControlCenter({}, {}, {});
+  const view = webview(center);
+  assert.match(view.html, /base-uri 'none'/);
+  assert.match(view.html, /form-action 'none'/);
+});
+
+test('escapes model and usage values rendered into the webview', () => {
+  const center = new QoderControlCenter({}, {}, {});
+  const view = webview(center);
+  view.dispatch('window:message', { data: { type: 'state', state: {
+    patConfigured: true, loadedFromQoder: true, catalogStatus: 'loaded',
+    models: [{
+      id: 'x"<script>',
+      name: '<img onerror=x>',
+      maxContextWindow: 1_000_000,
+      maxOutputTokens: 1_000,
+      isFree: true,
+    }],
+    config: { nativeToolLoop: true }, usageStatus: 'loaded',
+    usage: {
+      source: 'personal', plan: 'p<script>',
+      primary: { total: 100, used: 50, remaining: 50, unit: '<b>u</b>', percentage: 50 },
+    },
+  } } });
+  const markup = view.elements.app.innerHTML;
+  assert.doesNotMatch(markup, /<script>/i);
+  assert.doesNotMatch(markup, /<img onerror=x>/);
+  assert.doesNotMatch(markup, /<b>u<\/b>/);
+  assert.match(markup, /&lt;img onerror=x&gt;/);
+  assert.match(markup, /&lt;b&gt;u&lt;\/b&gt;/);
+  assert.match(markup, /p&lt;script&gt;/);
+});
+
+test('renders an accessible usage progress bar', () => {
+  const center = new QoderControlCenter({}, {}, {});
+  const view = webview(center);
+  view.dispatch('window:message', { data: { type: 'state', state: {
+    patConfigured: true, loadedFromQoder: true, catalogStatus: 'loaded',
+    models: [], config: { nativeToolLoop: true }, usageStatus: 'loaded',
+    usage: {
+      source: 'organization', plan: 'enterprise',
+      primary: { total: 10_000, used: 1_502, remaining: 8_498, unit: 'credits', percentage: 15.02 },
+    },
+  } } });
+  const markup = view.elements.app.innerHTML;
+  assert.match(markup, /role="progressbar"/);
+  assert.match(markup, /aria-valuemin="0"/);
+  assert.match(markup, /aria-valuemax="100"/);
+  assert.match(markup, /aria-valuenow="15\.02"/);
+  assert.match(markup, /aria-label="Qoder 用量使用进度"/);
+});
+
+test('displays a zero price factor as free without mislabeling a positive factor', () => {
+  const center = new QoderControlCenter({}, {}, {});
+  const view = webview(center);
+  view.dispatch('window:message', { data: { type: 'state', state: {
+    patConfigured: true, loadedFromQoder: true, catalogStatus: 'loaded',
+    models: [
+      { id: 'free', name: 'Free', priceFactor: 0 },
+      { id: 'paid', name: 'Paid', isFree: true, priceFactor: 0.5 },
+    ],
+    config: { nativeToolLoop: true }, usageStatus: 'not-loaded',
+  } } });
+  const markup = view.elements.app.innerHTML;
+  assert.match(markup, /免费（Qoder目录）/);
+  assert.match(markup, /0\.5x/);
+});
+
+test('ignores malformed webview messages without throwing', async () => {
+  const center = new QoderControlCenter({}, {}, {});
+  await center.handleMessage(null);
+  await center.handleMessage('setSetting');
+  await center.handleMessage([]);
+  await center.handleMessage({ type: 42 });
+  await center.handleMessage({ type: 'setSetting', key: 123, value: 'x' });
+  await center.handleMessage({ type: 'setModelSetting', modelId: null, key: 'contextWindow', value: 1 });
+});
+
+test('rejects a context window outside the selected model whitelist', async (t) => {
+  const writes = [];
+  const values = {};
+  t.mock.method(vscode.workspace, 'getConfiguration', () => ({
+    get: (key, fallback) => values[key] ?? fallback,
+    async update(key, value, scope) { values[key] = value; writes.push({ key, value, scope }); },
+  }));
+  const provider = {
+    async getCatalogSnapshot() {
+      return {
+        models: [{ id: 'gmodel', availableContextWindows: [200_000, 1_000_000] }],
+        loadedFromQoder: true,
+        refreshedAt: Date.now(),
+      };
+    },
+  };
+  const center = new QoderControlCenter({ subscriptions: [] }, provider, { async get() {} });
+  await center.handleMessage({
+    type: 'setModelSetting', modelId: 'gmodel', key: 'contextWindow', value: 300_000,
+  });
+  assert.equal(writes.length, 0);
+  await center.handleMessage({
+    type: 'setModelSetting', modelId: 'gmodel', key: 'contextWindow', value: 200_000,
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].value.gmodel.contextWindow, 200_000);
+});

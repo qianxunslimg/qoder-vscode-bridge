@@ -7,6 +7,13 @@ import '../scripts/vscode-mock-require.cjs';
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
 const vscode = require('vscode');
+let languageModelThinkingPart;
+Object.defineProperty(vscode, 'LanguageModelThinkingPart', {
+  configurable: true,
+  enumerable: true,
+  get() { return languageModelThinkingPart; },
+  set(value) { languageModelThinkingPart = value; },
+});
 const sdk = require('@qoder-ai/qoder-agent-sdk');
 const originalLoad = Module._load;
 let makeQuery;
@@ -177,6 +184,86 @@ test('text-only fallback cancellation exits a stalled SDK read promptly', async 
   provider.dispose();
 });
 
+test('disposing the provider aborts active text-only SDK requests', async () => {
+  let abortController;
+  let closeCalls = 0;
+  makeQuery = ({ options }) => {
+    abortController = options.abortController;
+    return {
+      [Symbol.asyncIterator]() { return this; },
+      next() { return new Promise(() => {}); },
+      async close() { closeCalls += 1; },
+    };
+  };
+  const provider = new QoderModelProvider({ async get() { return 'fake-token'; } });
+  const pending = request(provider, []);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(abortController);
+  assert.equal(abortController.signal.aborted, false);
+
+  provider.dispose();
+  const outcome = await raceWithTimeout(pending, 100);
+
+  assert.equal(abortController.signal.aborted, true);
+  assert.ok(outcome instanceof Error, String(outcome));
+  assert.equal(closeCalls, 1);
+});
+
+test('warns once per threshold when host tools exceed maxNativeTools', async () => {
+  const original = vscode.workspace.getConfiguration;
+  const tools = Array.from({ length: 9 }, (_, index) => ({
+    name: `host_tool_${index}`,
+    description: `Host tool ${index}.`,
+    inputSchema: { type: 'object' },
+  }));
+  let queryOptions;
+  makeQuery = ({ options }) => {
+    queryOptions = options;
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'result', subtype: 'success', result: 'Done.', errors: [] };
+      },
+      async close() {},
+    };
+  };
+  vscode.workspace.getConfiguration = () => ({
+    get(key, fallback) {
+      return key === 'maxNativeTools' ? 8 : fallback;
+    },
+  });
+  const logs = [];
+  const provider = new QoderModelProvider(
+    { async get() { return 'fixture-token'; } },
+    (line) => logs.push(line),
+  );
+  const output = [];
+  try {
+    await provider.provideLanguageModelChatResponse(
+      model,
+      messages,
+      { tools },
+      { report(part) { output.push(part); } },
+      token,
+    );
+    await provider.provideLanguageModelChatResponse(
+      model,
+      messages,
+      { tools },
+      { report(part) { output.push(part); } },
+      token,
+    );
+    assert.equal(queryOptions.tools.length, 8);
+    const warnings = logs.filter((line) => line.includes('native_tools_truncated'));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /"toolCount":9/);
+    assert.match(warnings[0], /"selectedCount":8/);
+    assert.match(warnings[0], /"maxNativeTools":8/);
+  } finally {
+    vscode.workspace.getConfiguration = original;
+    provider.dispose();
+  }
+});
+
 test('native session isolates its MCP tools from local Qoder settings', async () => {
   let queryOptions;
   makeQuery = ({ options }) => {
@@ -339,6 +426,162 @@ test('does not suppress a different tool call after recovering a session', async
     const invocation = output.find((part) => part instanceof vscode.LanguageModelToolCallPart);
     assert.equal(invocation?.input.filePath, 'two');
   } finally { provider.dispose(); }
+});
+
+test('registers proxy tools with a passthrough schema that keeps undeclared fields', async () => {
+  let queryOptions;
+  makeQuery = ({ options }) => {
+    queryOptions = options;
+    return {
+      async *[Symbol.asyncIterator]() {},
+      async close() {},
+    };
+  };
+  const session = new NativeQoderSession({
+    pat: 'fake-token',
+    cwd: process.cwd(),
+    model: 'ultimate',
+    maxTurns: 3,
+    prompt: 'hello',
+    nativeTools: [{
+      name: 'read_file',
+      description: 'Read a file.',
+      inputSchema: {
+        type: 'object',
+        properties: { filePath: { type: 'string' } },
+        required: ['filePath'],
+      },
+    }],
+  });
+  try {
+    const proxyName = queryOptions.tools[0];
+    const registered = queryOptions.mcpServers['qoder-vscode-bridge']
+      .instance._registeredTools[proxyName];
+    assert.ok(registered);
+    const parsed = registered.inputSchema.safeParse({
+      filePath: 'README.md',
+      undeclared: 'kept',
+    });
+    assert.equal(parsed.success, true);
+    assert.deepEqual(parsed.data, {
+      filePath: 'README.md',
+      undeclared: 'kept',
+    });
+  } finally {
+    await session.close();
+  }
+});
+
+test('text-only streaming reports thinking parts only when the host exposes the constructor', async () => {
+  makeQuery = () => ({
+    async *[Symbol.asyncIterator]() {
+      yield { type: 'stream_event', event: { delta: { type: 'thinking_delta', thinking: 'hidden reasoning' } } };
+      yield { type: 'stream_event', event: { delta: { type: 'text_delta', text: 'Visible answer' } } };
+      yield { type: 'result', subtype: 'success', result: 'Visible answer', errors: [] };
+    },
+    async close() {},
+  });
+  const original = vscode.LanguageModelThinkingPart;
+  try {
+    vscode.LanguageModelThinkingPart = undefined;
+    const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
+    const output = [];
+    try {
+      await request(provider, output);
+    } finally { provider.dispose(); }
+    assert.equal(output.some((part) => part.value === 'hidden reasoning'), false);
+    assert.ok(output.every((part) => part instanceof vscode.LanguageModelTextPart));
+    assert.ok(output.some((part) => part.value === 'Visible answer'));
+
+    class ThinkingPart {
+      constructor(value) { this.value = value; }
+    }
+    vscode.LanguageModelThinkingPart = ThinkingPart;
+    const thinkingProvider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
+    const thinkingOutput = [];
+    try {
+      await request(thinkingProvider, thinkingOutput);
+    } finally { thinkingProvider.dispose(); }
+    const thinkingPart = thinkingOutput.find((part) => part instanceof ThinkingPart);
+    assert.equal(thinkingPart?.value, 'hidden reasoning');
+    assert.ok(
+      thinkingOutput.some((part) =>
+        part instanceof vscode.LanguageModelTextPart && part.value === 'Visible answer'),
+    );
+  } finally {
+    if (original === undefined) {
+      delete vscode.LanguageModelThinkingPart;
+    } else {
+      vscode.LanguageModelThinkingPart = original;
+    }
+  }
+});
+
+test('exposes the configured native tool limit through model capabilities', async () => {
+  const original = vscode.workspace.getConfiguration;
+  vscode.workspace.getConfiguration = () => ({
+    get(key, fallback) {
+      return key === 'maxNativeTools' ? 32 : fallback;
+    },
+  });
+  const provider = new QoderModelProvider({ async get() { return 'fixture-token'; } });
+  provider.metadataSession.getAvailableModels = async () => [
+    { value: 'qmodel', displayName: 'Qmodel' },
+  ];
+  try {
+    const models = await provider.provideLanguageModelChatInformation({}, token);
+    assert.equal(models[0].capabilities.toolCalling, 32);
+  } finally {
+    vscode.workspace.getConfiguration = original;
+    provider.dispose();
+  }
+});
+
+test('does not warn when deduplicated host tools fit under maxNativeTools', async () => {
+  const original = vscode.workspace.getConfiguration;
+  const tools = [
+    { name: 'qoder_read_file', description: 'Read a workspace file.', inputSchema: { type: 'object' } },
+    { name: 'read_file', description: 'Read a file.', inputSchema: { type: 'object' } },
+    ...Array.from({ length: 7 }, (_, index) => ({
+      name: `host_tool_${index}`,
+      description: `Host tool ${index}.`,
+      inputSchema: { type: 'object' },
+    })),
+  ];
+  let queryOptions;
+  makeQuery = ({ options }) => {
+    queryOptions = options;
+    return {
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'result', subtype: 'success', result: 'Done.', errors: [] };
+      },
+      async close() {},
+    };
+  };
+  vscode.workspace.getConfiguration = () => ({
+    get(key, fallback) {
+      return key === 'maxNativeTools' ? 8 : fallback;
+    },
+  });
+  const logs = [];
+  const provider = new QoderModelProvider(
+    { async get() { return 'fixture-token'; } },
+    (line) => logs.push(line),
+  );
+  try {
+    await provider.provideLanguageModelChatResponse(
+      model,
+      messages,
+      { tools },
+      { report() {} },
+      token,
+    );
+    assert.equal(queryOptions.tools.length, 8);
+    assert.equal(logs.some((line) => line.includes('native_tools_truncated')), false);
+  } finally {
+    vscode.workspace.getConfiguration = original;
+    provider.dispose();
+  }
 });
 
 test('keeps parallel long tool loops isolated through the provider and MCP boundary', { timeout: 10_000 }, async () => {

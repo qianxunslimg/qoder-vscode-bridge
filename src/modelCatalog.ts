@@ -20,6 +20,7 @@ export interface QoderModelDescriptor {
   readonly defaultEffort?: string;
   readonly supportsDisabled?: boolean;
   readonly priceFactor?: number;
+  readonly toolCalling?: boolean;
   readonly tags?: readonly string[];
   readonly detail?: string;
   readonly tooltip?: string;
@@ -50,7 +51,7 @@ function positiveFactor(value: number | undefined): number | undefined {
     : undefined;
 }
 
-function formatTokenCount(value: number): string {
+export function formatTokenCount(value: number): string {
   if (value >= 1_000_000 && value % 1_000_000 === 0) {
     return `${value / 1_000_000}M`;
   }
@@ -58,6 +59,29 @@ function formatTokenCount(value: number): string {
     return `${value / 1_000}K`;
   }
   return `${value}`;
+}
+
+export function isModelFree(model: {
+  readonly isFree?: boolean;
+  readonly priceFactor?: number;
+}): boolean {
+  return positiveFactor(model.priceFactor) === undefined &&
+    (model.isFree === true || model.priceFactor === 0);
+}
+
+export function formatPriceFactor(priceFactor: number): string {
+  return `${priceFactor.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}x`;
+}
+
+export function formatBillingLabel(model: {
+  readonly isFree?: boolean;
+  readonly priceFactor?: number;
+}): string {
+  const factor = positiveFactor(model.priceFactor);
+  if (factor !== undefined) {
+    return formatPriceFactor(factor);
+  }
+  return isModelFree(model) ? '免费（Qoder目录）' : '计费未提供';
 }
 
 function maximumContextWindow(model: Pick<ModelInfo, 'availableContextWindows'>):
@@ -72,8 +96,8 @@ function detailForModel(model: ModelInfo, maxContextWindow?: number): string {
   const parts = ['Qoder'];
   const factor = positiveFactor(model.priceFactor);
   if (factor !== undefined) {
-    parts.push(`${factor}x`);
-  } else if (model.isFree || model.priceFactor === 0) {
+    parts.push(formatPriceFactor(factor));
+  } else if (isModelFree(model)) {
     parts.push('free');
   }
   if (maxContextWindow !== undefined) {
@@ -95,12 +119,16 @@ export function modelInfoToDescriptor(
   }
 
   const name = model.displayName?.trim() || id;
-  const maxOutputTokens =
-    positiveNumber(model.maxOutputTokens) ?? FALLBACK_MAX_OUTPUT_TOKENS;
+  const explicitMaxOutputTokens = positiveNumber(model.maxOutputTokens);
+  const maxOutputTokens = explicitMaxOutputTokens ?? FALLBACK_MAX_OUTPUT_TOKENS;
   const maxContextWindow = maximumContextWindow(model);
-  const maxInputTokens = maxContextWindow
-    ? Math.max(1, maxContextWindow - maxOutputTokens)
-    : positiveNumber(model.maxInputTokens) ?? FALLBACK_MAX_INPUT_TOKENS;
+  const explicitMaxInputTokens = positiveNumber(model.maxInputTokens);
+  const maxInputTokens =
+    explicitMaxOutputTokens === undefined && explicitMaxInputTokens !== undefined
+      ? explicitMaxInputTokens
+      : maxContextWindow
+        ? Math.max(1, maxContextWindow - maxOutputTokens)
+        : explicitMaxInputTokens ?? FALLBACK_MAX_INPUT_TOKENS;
   const contextWindows = model.availableContextWindows
     ?.map(positiveNumber)
     .filter((value): value is number => value !== undefined);
@@ -116,7 +144,7 @@ export function modelInfoToDescriptor(
     defaultContextWindow,
     availableContextWindows: contextWindows,
     isDefault: model.isDefault,
-    isFree: model.isFree,
+    isFree: isModelFree(model),
     isReasoning: model.isReasoning,
     imageInput: model.isVl === true,
     efforts: model.efforts?.filter((effort) => effort.trim().length > 0),

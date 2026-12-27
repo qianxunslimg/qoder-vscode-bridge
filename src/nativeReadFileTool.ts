@@ -32,12 +32,20 @@ function workspaceRoots(): string[] {
 
 function isInside(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return (
+    relative === '' ||
+    (relative !== '..' &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative))
+  );
 }
 
-function resolveWorkspaceFile(filePath: string): string {
+function resolveWorkspaceFile(filePath: unknown): string {
+  if (typeof filePath !== 'string') {
+    throw new Error('qoder_read_file requires a non-empty file_path.');
+  }
   const normalized = filePath.trim();
-  if (!normalized) {
+  if (!normalized || normalized.includes('\u0000')) {
     throw new Error('qoder_read_file requires a non-empty file_path.');
   }
   const resolved = path.resolve(normalized);
@@ -51,16 +59,46 @@ function resolveWorkspaceFile(filePath: string): string {
   return resolved;
 }
 
+function validatedLineOption(
+  option: 'offset' | 'limit',
+  value: unknown,
+  fallback: number,
+): number {
+  if (value === undefined || value === null) {
+    return fallback;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) {
+    throw new Error(`qoder_read_file ${option} must be a finite integer.`);
+  }
+  if (value < 0) {
+    throw new Error(`qoder_read_file ${option} must be a non-negative integer.`);
+  }
+  return value;
+}
+
+async function realWorkspaceRoots(): Promise<string[]> {
+  const roots = workspaceRoots();
+  return Promise.all(
+    roots.map(async (root) => {
+      try {
+        return await realpath(root);
+      } catch {
+        return root;
+      }
+    }),
+  );
+}
+
 function boundedLines(
   text: string,
-  offset: number | undefined,
-  limit: number | undefined,
+  offset: number,
+  limit: number,
 ): string {
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  const start = Math.max(0, Math.floor(offset ?? 0));
+  const start = Math.max(0, Math.floor(offset));
   const count = Math.min(
     MAX_LINE_LIMIT,
-    Math.max(1, Math.floor(limit ?? DEFAULT_LINE_LIMIT)),
+    Math.max(1, Math.floor(limit)),
   );
   const selected = lines.slice(start, start + count);
   const prefix = `Lines ${start + 1}-${Math.min(start + count, lines.length)} of ${lines.length}:\n`;
@@ -72,9 +110,13 @@ export async function readWorkspaceFile(
   input: QoderReadFileInput,
   token: vscode.CancellationToken,
 ): Promise<string> {
-  const requestedPath = resolveWorkspaceFile(input.file_path);
+  const offset = validatedLineOption('offset', input?.offset, 0);
+  const requestedLimit = validatedLineOption('limit', input?.limit, DEFAULT_LINE_LIMIT);
+  const limit = requestedLimit === 0 ? 1 : requestedLimit;
+  const requestedPath = resolveWorkspaceFile(input?.file_path);
   const filePath = await realpath(requestedPath);
-  if (!workspaceRoots().some((root) => isInside(root, filePath))) {
+  const roots = await realWorkspaceRoots();
+  if (!roots.some((root) => isInside(root, filePath))) {
     throw new Error('qoder_read_file cannot follow a symlink outside the current workspace.');
   }
   const { signal, dispose } = cancellationSignal(token);
@@ -84,7 +126,7 @@ export async function readWorkspaceFile(
       throw new Error(`Not a regular file: ${filePath}`);
     }
     const text = await readFile(filePath, { encoding: 'utf8', signal });
-    return boundedLines(text, input.offset, input.limit);
+    return boundedLines(text, offset, limit);
   } finally {
     dispose();
   }

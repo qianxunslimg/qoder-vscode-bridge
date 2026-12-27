@@ -36,6 +36,33 @@ export const MIN_NATIVE_TOOL_RESULT_TIMEOUT_MS = 5 * 1000;
 export const MAX_NATIVE_TOOL_RESULT_TIMEOUT_MS = 30 * 60 * 1000;
 export const MIN_SDK_IDLE_TIMEOUT_MS = 30 * 1000;
 export const MAX_SDK_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+export const DEFAULT_MAX_TURNS = 100;
+export const MIN_MAX_TURNS = 1;
+export const MAX_MAX_TURNS = 100;
+export const MIN_MAX_NATIVE_TOOLS = 8;
+export const MAX_MAX_NATIVE_TOOLS = 128;
+/**
+ * Current VS Code / Copilot Chat hosts expose about 91 language model tools.
+ * Keeping the default at that count preserves the complete host tool set;
+ * hosts with more tools are truncated safely and reported by the provider.
+ */
+export const DEFAULT_MAX_NATIVE_TOOLS = 91;
+export const MIN_MAX_INLINE_REFERENCE_CHARS = 0;
+export const MAX_MAX_INLINE_REFERENCE_CHARS = 100_000;
+
+function clampConfigNumber(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  integer = false,
+): number {
+  const finite = typeof value === 'number' && Number.isFinite(value)
+    ? value
+    : fallback;
+  const clamped = Math.max(min, Math.min(max, finite));
+  return integer ? Math.floor(clamped) : clamped;
+}
 
 const REASONING_EFFORTS: readonly ReasoningEffort[] = [
   'auto',
@@ -86,48 +113,47 @@ export function readConfig(): BridgeConfig {
   const modelOverrides = readModelOverrides(
     configuration.get<unknown>('modelOverrides', {}),
   );
-  const maxTurns = Math.max(
-    1,
-    Math.min(100, configuration.get<number>('maxTurns', 100)),
+  const maxTurns = clampConfigNumber(
+    configuration.get<number>('maxTurns', DEFAULT_MAX_TURNS),
+    DEFAULT_MAX_TURNS,
+    MIN_MAX_TURNS,
+    MAX_MAX_TURNS,
+    true,
   );
-  const maxNativeTools = Math.max(
-    8,
-    Math.min(128, configuration.get<number>('maxNativeTools', 91)),
+  const maxNativeTools = clampConfigNumber(
+    configuration.get<number>('maxNativeTools', DEFAULT_MAX_NATIVE_TOOLS),
+    DEFAULT_MAX_NATIVE_TOOLS,
+    MIN_MAX_NATIVE_TOOLS,
+    MAX_MAX_NATIVE_TOOLS,
+    true,
   );
-  const configuredNativeToolResultTimeoutMs = configuration.get<number>(
-    'nativeToolResultTimeoutMs',
-    DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
-  );
-  const nativeToolResultTimeoutMs = Number.isFinite(
-    configuredNativeToolResultTimeoutMs,
-  )
-    ? Math.max(
-        MIN_NATIVE_TOOL_RESULT_TIMEOUT_MS,
-        Math.min(
-          MAX_NATIVE_TOOL_RESULT_TIMEOUT_MS,
-          configuredNativeToolResultTimeoutMs,
-        ),
-      )
-    : DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS;
-  const configuredSdkIdleTimeoutMs = configuration.get<number>(
-    'sdkIdleTimeoutMs',
-    DEFAULT_SDK_IDLE_TIMEOUT_MS,
-  );
-  const sdkIdleTimeoutMs = Number.isFinite(configuredSdkIdleTimeoutMs)
-    ? Math.max(
-        MIN_SDK_IDLE_TIMEOUT_MS,
-        Math.min(MAX_SDK_IDLE_TIMEOUT_MS, configuredSdkIdleTimeoutMs),
-      )
-    : DEFAULT_SDK_IDLE_TIMEOUT_MS;
-  const maxInlineReferenceChars = Math.max(
-    0,
-    Math.min(
-      100_000,
-      configuration.get<number>(
-        'maxInlineReferenceChars',
-        DEFAULT_MAX_INLINE_REFERENCE_CHARS,
-      ),
+  const nativeToolResultTimeoutMs = clampConfigNumber(
+    configuration.get<number>(
+      'nativeToolResultTimeoutMs',
+      DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
     ),
+    DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
+    MIN_NATIVE_TOOL_RESULT_TIMEOUT_MS,
+    MAX_NATIVE_TOOL_RESULT_TIMEOUT_MS,
+  );
+  const sdkIdleTimeoutMs = clampConfigNumber(
+    configuration.get<number>(
+      'sdkIdleTimeoutMs',
+      DEFAULT_SDK_IDLE_TIMEOUT_MS,
+    ),
+    DEFAULT_SDK_IDLE_TIMEOUT_MS,
+    MIN_SDK_IDLE_TIMEOUT_MS,
+    MAX_SDK_IDLE_TIMEOUT_MS,
+  );
+  const maxInlineReferenceChars = clampConfigNumber(
+    configuration.get<number>(
+      'maxInlineReferenceChars',
+      DEFAULT_MAX_INLINE_REFERENCE_CHARS,
+    ),
+    DEFAULT_MAX_INLINE_REFERENCE_CHARS,
+    MIN_MAX_INLINE_REFERENCE_CHARS,
+    MAX_MAX_INLINE_REFERENCE_CHARS,
+    true,
   );
 
   return {

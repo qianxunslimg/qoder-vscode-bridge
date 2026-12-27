@@ -5,8 +5,14 @@ const SECRET_KEY = 'qoderBridge.personalAccessToken';
 export class TokenStore {
   public constructor(private readonly secrets: vscode.SecretStorage) {}
 
-  public get(): Thenable<string | undefined> {
-    return this.secrets.get(SECRET_KEY);
+  public async get(): Promise<string | undefined> {
+    const stored = await this.secrets.get(SECRET_KEY);
+    const normalized = stored?.trim();
+    if (normalized) {
+      return normalized;
+    }
+    const environmentToken = process.env.QODER_PERSONAL_ACCESS_TOKEN?.trim();
+    return environmentToken ? environmentToken : undefined;
   }
 
   public onDidChange(listener: () => void): vscode.Disposable {
@@ -19,7 +25,12 @@ export class TokenStore {
   }
 
   public async set(token: string): Promise<void> {
-    await this.secrets.store(SECRET_KEY, token);
+    const normalized = token.trim();
+    if (!normalized) {
+      await this.clear();
+      return;
+    }
+    await this.secrets.store(SECRET_KEY, normalized);
   }
 
   public async clear(): Promise<void> {

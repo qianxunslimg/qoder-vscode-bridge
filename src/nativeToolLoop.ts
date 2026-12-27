@@ -4,10 +4,10 @@ import {
   accessToken,
   createSdkMcpServer,
   query,
-  tool,
   type Query,
   type SDKMessage,
   type SDKUserMessage,
+  type SdkMcpToolDefinition,
 } from '@qoder-ai/qoder-agent-sdk';
 import { z } from 'zod';
 import type { QoderPromptInput } from './messageAdapter.js';
@@ -28,6 +28,46 @@ export const QODER_READ_FILE_TOOL_NAME = 'qoder_read_file';
 const QODER_MCP_SERVER_NAME = 'qoder-vscode-bridge';
 const NATIVE_CALL_ID_PREFIX = 'qoder-native-';
 const QODER_NATIVE_TOOL_PREFIX = 'qoder_native_';
+const PROXY_CALLBACK_GRACE_MS = 500;
+const MAX_DEFERRED_PROXY_REQUESTS = 128;
+const MIN_SECONDS_STYLE_TIMEOUT = 600;
+const MAX_SECONDS_STYLE_TIMEOUT = 1_000;
+
+// Tools that never mutate workspace or host state. They are safe for the SDK
+// to schedule concurrently and must not be advertised as destructive.
+const READ_ONLY_TOOL_NAMES = new Set([
+  'read',
+  'read_file',
+  'qoder_read_file',
+  'get_terminal_output',
+  'grep',
+  'grep_search',
+  'search',
+  'find_files',
+  'list_dir',
+  'list_files',
+  'glob',
+  'semantic_search',
+  'get_errors',
+  'view_file',
+  'view_image',
+  'file_search',
+  'list_code_usages',
+  'vscode_listcodeusages',
+  'web_fetch',
+  'web_search',
+]);
+
+export function nativeToolAnnotationsFor(toolName: string): {
+  readonly readOnlyHint: boolean;
+  readonly destructiveHint: boolean;
+} {
+  const readOnly = READ_ONLY_TOOL_NAMES.has(toolName.toLowerCase());
+  return {
+    readOnlyHint: readOnly,
+    destructiveHint: !readOnly,
+  };
+}
 
 type JsonObject = Record<string, unknown>;
 
@@ -250,12 +290,13 @@ function parsedProxyInput(
   if (!proxy.inputSchema) {
     return normalizeNativeToolInput(proxy.name, input);
   }
-  // The MCP server validates with this same Zod shape, which strips unknown
-  // object properties before the callback receives its input.
-  const parsed = z.object(nativeToolInputShape(proxy.inputSchema)).safeParse(input);
+  // Use the same passthrough schema that the MCP server registers so the
+  // callback input and the expected host input cannot diverge.
+  const schema = nativeToolInputZodSchema(proxy.inputSchema);
+  const parsed = schema.safeParse(input);
   return normalizeNativeToolInput(
     proxy.name,
-    parsed.success ? parsed.data as Record<string, unknown> : input,
+    (parsed.success ? parsed.data : input) as Record<string, unknown>,
   );
 }
 
@@ -286,33 +327,63 @@ function withJsonSchemaDescription(value: JsonObject, schema: any): any {
   return description ? schema.describe(description) : schema;
 }
 
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function applyNumberConstraints(schema: any, value: JsonObject): any {
+  let result = schema;
+  const minimum = finiteNumber(value.minimum);
+  const maximum = finiteNumber(value.maximum);
+  const exclusiveMinimum = finiteNumber(value.exclusiveMinimum);
+  const exclusiveMaximum = finiteNumber(value.exclusiveMaximum);
+  if (exclusiveMinimum !== undefined) {
+    result = result.gt(exclusiveMinimum);
+  } else if (minimum !== undefined) {
+    result = result.gte(minimum);
+  }
+  if (exclusiveMaximum !== undefined) {
+    result = result.lt(exclusiveMaximum);
+  } else if (maximum !== undefined) {
+    result = result.lte(maximum);
+  }
+  return result;
+}
+
 function jsonSchemaToZod(schema: unknown): any {
   const value = objectValue(schema);
   if (!value) {
     return z.unknown();
   }
 
+  const finish = (base: any): any => {
+    let result = base;
+    if (value.nullable === true && result && typeof result.nullable === 'function') {
+      result = result.nullable();
+    }
+    return withJsonSchemaDescription(value, result);
+  };
+
   const enumValues = arrayValue(value.enum);
   if (enumValues && enumValues.length > 0) {
     if (enumValues.length === 1) {
-      return withJsonSchemaDescription(value, jsonSchemaLiteral(enumValues[0]));
+      return finish(jsonSchemaLiteral(enumValues[0]));
     }
-    return withJsonSchemaDescription(
-      value,
+    return finish(
       z.union(enumValues.map(jsonSchemaLiteral) as [any, any, ...any[]]),
     );
+  }
+
+  if (Object.prototype.hasOwnProperty.call(value, 'const')) {
+    return finish(jsonSchemaLiteral(value.const));
   }
 
   const alternatives = arrayValue(value.oneOf ?? value.anyOf);
   if (alternatives && alternatives.length > 0) {
     if (alternatives.length === 1) {
-      return withJsonSchemaDescription(
-        value,
-        jsonSchemaToZod(alternatives[0]),
-      );
+      return finish(jsonSchemaToZod(alternatives[0]));
     }
-    return withJsonSchemaDescription(
-      value,
+    return finish(
       z.union(
         alternatives.map(jsonSchemaToZod) as [any, any, ...any[]],
       ),
@@ -321,52 +392,108 @@ function jsonSchemaToZod(schema: unknown): any {
 
   const type = value.type;
   if (Array.isArray(type)) {
-    if (type.length === 1) {
-      return withJsonSchemaDescription(
-        value,
-        jsonSchemaToZod({ type: type[0] }),
+    const types = type.filter((item): item is string => typeof item === 'string');
+    const nonNullTypes = types.filter((item) => item !== 'null');
+    if (nonNullTypes.length === 0) {
+      return finish(z.null());
+    }
+    let parsed: any;
+    if (nonNullTypes.length === 1) {
+      parsed = jsonSchemaToZod({
+        ...value,
+        type: nonNullTypes[0],
+        nullable: false,
+      });
+    } else {
+      parsed = z.union(
+        nonNullTypes.map((item) =>
+          jsonSchemaToZod({ ...value, type: item, nullable: false }),
+        ) as [any, any, ...any[]],
       );
     }
-    return withJsonSchemaDescription(
-      value,
-      z.union(
-        type.map((item) => jsonSchemaToZod({ type: item })) as [
-          any,
-          any,
-          ...any[],
-        ],
-      ),
-    );
+    if ((types.includes('null') || value.nullable === true) &&
+        parsed && typeof parsed.nullable === 'function') {
+      parsed = parsed.nullable();
+    }
+    return withJsonSchemaDescription(value, parsed);
   }
 
   let parsed: any;
   switch (type) {
-    case 'string':
-      parsed = z.string();
+    case 'string': {
+      let stringSchema: any = z.string();
+      const minLength = finiteNumber(value.minLength);
+      const maxLength = finiteNumber(value.maxLength);
+      if (minLength !== undefined) {
+        stringSchema = stringSchema.min(Math.max(0, Math.floor(minLength)));
+      }
+      if (maxLength !== undefined) {
+        stringSchema = stringSchema.max(Math.max(0, Math.floor(maxLength)));
+      }
+      const pattern = textValue(value.pattern);
+      if (pattern) {
+        try {
+          stringSchema = stringSchema.regex(new RegExp(pattern));
+        } catch {
+          // Ignore an unsupported pattern instead of losing the string schema.
+        }
+      }
+      parsed = stringSchema;
       break;
+    }
     case 'integer':
-      parsed = z.number().int();
+      parsed = applyNumberConstraints(z.number().int(), value);
       break;
     case 'number':
-      parsed = z.number();
+      parsed = applyNumberConstraints(z.number(), value);
       break;
     case 'boolean':
       parsed = z.boolean();
       break;
-    case 'array':
-      parsed = z.array(jsonSchemaToZod(value.items));
+    case 'null':
+      parsed = z.null();
       break;
+    case 'array': {
+      let arraySchema: any = z.array(jsonSchemaToZod(value.items));
+      const minItems = finiteNumber(value.minItems);
+      const maxItems = finiteNumber(value.maxItems);
+      if (minItems !== undefined) {
+        arraySchema = arraySchema.min(Math.max(0, Math.floor(minItems)));
+      }
+      if (maxItems !== undefined) {
+        arraySchema = arraySchema.max(Math.max(0, Math.floor(maxItems)));
+      }
+      parsed = arraySchema;
+      break;
+    }
     case 'object': {
       const shape = jsonSchemaShape(value);
-      parsed = Object.keys(shape).length > 0
-        ? z.object(shape)
-        : z.record(z.string(), z.unknown());
+      const additional = value.additionalProperties;
+      if (Object.keys(shape).length > 0) {
+        let objectSchema: any = z.object(shape);
+        if (additional === false) {
+          objectSchema = objectSchema.strict();
+        } else if (additional === true || additional === undefined) {
+          objectSchema = objectSchema.passthrough();
+        } else if (objectValue(additional) !== undefined || Array.isArray(additional)) {
+          objectSchema = objectSchema.catchall(jsonSchemaToZod(additional));
+        } else {
+          objectSchema = objectSchema.passthrough();
+        }
+        parsed = objectSchema;
+      } else if (additional === false) {
+        parsed = z.object({}).strict();
+      } else if (additional === undefined || additional === true) {
+        parsed = z.record(z.string(), z.unknown());
+      } else {
+        parsed = z.record(z.string(), jsonSchemaToZod(additional));
+      }
       break;
     }
     default:
       parsed = z.unknown();
   }
-  return withJsonSchemaDescription(value, parsed);
+  return finish(parsed);
 }
 
 function jsonSchemaShape(schema: unknown): Record<string, any> {
@@ -400,11 +527,28 @@ export function nativeToolInputShape(
 }
 
 /**
- * Qoder's built-in Bash timeout is expressed in milliseconds, but models can
- * still emit a small seconds-style value after crossing a provider boundary.
- * Such sub-second host timeouts immediately background an ordinary sync command
- * and make VS Code inject a separate terminal-completion turn. Repair only the
- * unambiguously tiny range and leave explicit async calls untouched.
+ * Builds the same passthrough object schema used for MCP validation and
+ * host callback input normalization. Unknown properties are retained instead
+ * of being silently stripped.
+ */
+export function nativeToolInputZodSchema(schema: object | undefined): any {
+  const value = objectValue(schema);
+  if (
+    value &&
+    (value.type === 'object' ||
+      (value.type === undefined && objectValue(value.properties)))
+  ) {
+    return jsonSchemaToZod({ ...value, type: 'object' });
+  }
+  return z.object(nativeToolInputShape(schema)).passthrough();
+}
+
+/**
+ * Qoder's built-in Bash timeout is expressed in milliseconds. Models can emit
+ * a seconds-style value after crossing a provider boundary, but ordinary
+ * millisecond delays (for example 500ms) must not be turned into 500 seconds.
+ * Repair only the upper sub-second range where whole-second intent is the
+ * documented contract; preserve small millisecond values as-is.
  */
 export function normalizeNativeToolInput(
   name: string,
@@ -417,8 +561,8 @@ export function normalizeNativeToolInput(
   if (
     typeof timeout !== 'number' ||
     !Number.isFinite(timeout) ||
-    timeout <= 0 ||
-    timeout >= 1_000
+    timeout < MIN_SECONDS_STYLE_TIMEOUT ||
+    timeout >= MAX_SECONDS_STYLE_TIMEOUT
   ) {
     return input;
   }
@@ -523,16 +667,39 @@ function resultIsError(message: vscode.LanguageModelToolResultPart): boolean {
   });
 }
 
-export function latestNativeToolResult(
+function nativeToolResultFromPart(
+  part: vscode.LanguageModelToolResultPart,
+): NativeToolResult {
+  const content = resultContent(part);
+  return {
+    callId: part.callId,
+    text: content
+      .filter((item) => item.type === 'text')
+      .map((item) => item.text)
+      .join(''),
+    isError: resultIsError(part),
+    ...(content.some((item) => item.type === 'image') ? { content } : {}),
+  };
+}
+
+/**
+ * Returns every native Qoder tool result contained in the newest message.
+ * VS Code delivers parallel tool results together in one message, so callers
+ * that continue a live session must resolve all of them instead of dropping
+ * earlier results.
+ */
+export function latestNativeToolResults(
   messages: readonly vscode.LanguageModelChatRequestMessage[],
-): NativeToolResult | undefined {
+): NativeToolResult[] {
   // A tool result is only a continuation boundary when it is the newest
   // message. Looking through the whole transcript would mistake an old,
   // already-completed Qoder tool call for the current user turn.
   const message = messages.at(-1);
   if (!message) {
-    return undefined;
+    return [];
   }
+  const seen = new Set<string>();
+  const reversed: NativeToolResult[] = [];
   for (let partIndex = message.content.length - 1; partIndex >= 0; partIndex -= 1) {
     const part = message.content[partIndex];
     if (!(part instanceof vscode.LanguageModelToolResultPart)) {
@@ -541,15 +708,19 @@ export function latestNativeToolResult(
     if (!part.callId.startsWith(NATIVE_CALL_ID_PREFIX)) {
       continue;
     }
-    const content = resultContent(part);
-    return {
-      callId: part.callId,
-      text: content.filter((item) => item.type === 'text').map((item) => item.text).join(''),
-      isError: resultIsError(part),
-      ...(content.some((item) => item.type === 'image') ? { content } : {}),
-    };
+    if (seen.has(part.callId)) {
+      continue;
+    }
+    seen.add(part.callId);
+    reversed.push(nativeToolResultFromPart(part));
   }
-  return undefined;
+  return reversed.reverse();
+}
+
+export function latestNativeToolResult(
+  messages: readonly vscode.LanguageModelChatRequestMessage[],
+): NativeToolResult | undefined {
+  return latestNativeToolResults(messages).at(-1);
 }
 
 export function recoveredNativeToolCall(
@@ -650,7 +821,8 @@ export class NativeQoderSession {
   private readonly q: Query;
   private readonly messages = new AsyncQueue<SDKMessage>();
   private readonly proxyRequests = new Map<string, AsyncQueue<ProxyRequest>>();
-  private readonly unmatchedProxyRequests = new Map<string, ProxyRequest[]>();
+  private unmatchedProxyRequests?: Map<string, ProxyRequest[]>;
+  private consumedRecoveredCallIds?: Set<string>;
   private readonly proxyTools = new Map<
     string,
     NativeToolDescriptor & { readonly proxyName: string }
@@ -702,59 +874,56 @@ export class NativeQoderSession {
 
     const server = createSdkMcpServer({
       name: QODER_MCP_SERVER_NAME,
-      tools: proxyTools.map((descriptor) =>
-        tool(
-          descriptor.proxyName,
-          [
-            `Proxy for the VS Code host tool ${descriptor.name}.`,
-            descriptor.description,
-            descriptor.name === 'run_in_terminal'
-              ? 'Its timeout field is milliseconds: use at least 10000 for short commands and 120000 or more for builds and tests.'
-              : '',
-            'Return the host result to Qoder without executing the operation inside Qoder.',
-          ].filter(Boolean).join(' '),
-          nativeToolInputShape(descriptor.inputSchema),
-          async (input) => {
-            const queue = this.proxyRequests.get(descriptor.proxyName);
-            if (!queue) {
-              throw new Error(`Missing proxy queue for ${descriptor.proxyName}.`);
-            }
-            const result = deferred<CallToolResult>();
-            // The Qoder SDK normally awaits this promise, but a cancelled
-            // query may abandon the MCP invocation before observing a
-            // rejection. Keep the rejection handled at the bridge boundary
-            // while preserving it for the SDK consumer.
-            void result.promise.catch(() => undefined);
-            const request = {
-              proxyName: descriptor.proxyName,
-              input: normalizeNativeToolInput(
-                descriptor.name,
-                input as Record<string, unknown>,
-              ),
-              result,
-            };
-            if (!queue.push(request)) {
-              result.reject(new Error('Qoder native tool session is closed.'));
-            }
-            this.log('proxy_queued', {
-              proxy: descriptor.proxyName,
-              tool: descriptor.name,
-              status: 'queued',
-              inputKeyCount: Object.keys(request.input).length,
-            });
-            return request.result.promise;
-          },
-          {
-            exposedName: descriptor.proxyName,
-            alwaysLoad: true,
-            permissionPolicy: 'always_allow',
-            annotations: {
-              readOnlyHint: descriptor.name === QODER_READ_FILE_TOOL_NAME,
-              destructiveHint: descriptor.name !== QODER_READ_FILE_TOOL_NAME,
-            },
-          },
-        ),
-      ),
+      // The SDK's tool() helper only accepts a Zod raw shape, but MCP input
+      // validation needs the full object schema built below to preserve
+      // passthrough/strict semantics from the host schema. Register definitions
+      // directly instead of casting a ZodObject into the raw-shape slot.
+      tools: proxyTools.map((descriptor): SdkMcpToolDefinition<any> => ({
+        name: descriptor.proxyName,
+        description: [
+          `Proxy for the VS Code host tool ${descriptor.name}.`,
+          descriptor.description,
+          descriptor.name === 'run_in_terminal'
+            ? 'Its timeout field is milliseconds: use at least 10000 for short commands and 120000 or more for builds and tests.'
+            : '',
+          'Return the host result to Qoder without executing the operation inside Qoder.',
+        ].filter(Boolean).join(' '),
+        inputSchema: nativeToolInputZodSchema(descriptor.inputSchema),
+        exposedName: descriptor.proxyName,
+        alwaysLoad: true,
+        permissionPolicy: 'always_allow',
+        annotations: nativeToolAnnotationsFor(descriptor.name),
+        handler: async (input) => {
+          const queue = this.proxyRequests.get(descriptor.proxyName);
+          if (!queue) {
+            throw new Error(`Missing proxy queue for ${descriptor.proxyName}.`);
+          }
+          const result = deferred<CallToolResult>();
+          // The Qoder SDK normally awaits this promise, but a cancelled
+          // query may abandon the MCP invocation before observing a
+          // rejection. Keep the rejection handled at the bridge boundary
+          // while preserving it for the SDK consumer.
+          void result.promise.catch(() => undefined);
+          const request = {
+            proxyName: descriptor.proxyName,
+            input: normalizeNativeToolInput(
+              descriptor.name,
+              input as Record<string, unknown>,
+            ),
+            result,
+          };
+          if (!queue.push(request)) {
+            result.reject(new Error('Qoder native tool session is closed.'));
+          }
+          this.log('proxy_queued', {
+            proxy: descriptor.proxyName,
+            tool: descriptor.name,
+            status: 'queued',
+            inputKeyCount: Object.keys(request.input).length,
+          });
+          return request.result.promise;
+        },
+      })),
     });
 
     this.q = query({
@@ -798,30 +967,48 @@ export class NativeQoderSession {
     result: NativeToolResult,
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
   ): Promise<NativeSessionBoundary> {
-    this.log('session_continue', {
-      callId: result.callId,
-      status: result.isError ? 'tool_error' : 'result_received',
-      textLength: textLength(result.text),
-      isError: result.isError,
-    });
-    const pending = this.pendingCalls.get(result.callId);
-    if (!pending) {
-      throw new Error(`Qoder native tool session has no pending call ${result.callId}.`);
+    return this.continueWithToolResults([result], progress);
+  }
+
+  public async continueWithToolResults(
+    results: readonly NativeToolResult[],
+    progress: vscode.Progress<vscode.LanguageModelResponsePart>,
+  ): Promise<NativeSessionBoundary> {
+    if (results.length === 0) {
+      throw new Error('Qoder native tool session requires at least one tool result.');
     }
-    this.clearPendingCall(result.callId);
-    if (result.isError) {
-      progress.report(
-        new vscode.LanguageModelTextPart(
-          '工具执行失败，Qoder 正在根据错误决定是否重试。\n\n',
-        ),
-      );
+    const pendingEntries: Array<{ result: NativeToolResult; pending: PendingCall }> = [];
+    for (const result of results) {
+      this.log('session_continue', {
+        callId: result.callId,
+        status: result.isError ? 'tool_error' : 'result_received',
+        textLength: textLength(result.text),
+        isError: result.isError,
+      });
+      const pending = this.pendingCalls.get(result.callId);
+      if (!pending) {
+        throw new Error(`Qoder native tool session has no pending call ${result.callId}.`);
+      }
+      pendingEntries.push({ result, pending });
     }
-    pending.result.resolve({
-      content: result.content?.length
-        ? result.content
-        : [{ type: 'text', text: result.text || '(empty tool result)' }],
-      isError: result.isError,
-    });
+    let reportedError = false;
+    for (const { result, pending } of pendingEntries) {
+      this.clearPendingCall(result.callId);
+      if (result.isError && !reportedError) {
+        reportedError = true;
+        progress.report(
+          new vscode.LanguageModelTextPart(
+            '工具执行失败，Qoder 正在根据错误决定是否重试。\n\n',
+          ),
+        );
+      }
+      pending.result.resolve({
+        content: result.content?.length
+          ? result.content
+          : [{ type: 'text', text: result.text || '(empty tool result)' }],
+        isError: result.isError,
+      });
+    }
     return this.consumeUntilBoundary(progress);
   }
 
@@ -946,19 +1133,42 @@ export class NativeQoderSession {
       throw new Error(`Qoder requested ${proxy.proxyName} without a proxy request.`);
     }
     const recovered = this.recoveredToolCall;
-    this.recoveredToolCall = undefined;
-    if (recovered && recovered.invocation.name === proxy.name &&
-        sameToolInput(parsedProxyInput(proxy, recovered.invocation.input), proxyRequest.input)) {
-      const result = recovered.result;
-      proxyRequest.result.resolve({
-        content: [
-          { type: 'text', text: '[This is the previous host result, reused after recovery. The tool was not re-executed.]' },
-          ...(result.content?.length ? result.content : [{ type: 'text' as const, text: result.text || '(empty tool result)' }]),
-        ],
-        isError: result.isError,
+    if (recovered) {
+      const consumed = this.consumedRecoveredIds();
+      const matches =
+        recovered.invocation.name === proxy.name &&
+        sameToolInput(
+          parsedProxyInput(proxy, recovered.invocation.input),
+          proxyRequest.input,
+        );
+      if (matches && !consumed.has(recovered.invocation.callId)) {
+        consumed.add(recovered.invocation.callId);
+        this.recoveredToolCall = undefined;
+        const result = recovered.result;
+        proxyRequest.result.resolve({
+          content: [
+            { type: 'text', text: '[This is the previous host result, reused after recovery. The tool was not re-executed.]' },
+            ...(result.content?.length ? result.content : [{ type: 'text' as const, text: result.text || '(empty tool result)' }]),
+          ],
+          isError: result.isError,
+        });
+        this.log('recovery_result_reused', {
+          callId: recovered.invocation.callId,
+          tool: proxy.name,
+          status: 'reused',
+          isError: result.isError,
+        });
+        return undefined;
+      }
+      // Consume the one-shot recovery context on mismatch as well, but never
+      // resolve an unrelated tool call with a stale result.
+      this.recoveredToolCall = undefined;
+      this.log('recovery_result_discarded', {
+        callId: recovered.invocation.callId,
+        tool: proxy.name,
+        status: matches ? 'duplicate' : 'mismatch',
+        isError: recovered.result.isError,
       });
-      this.log('recovery_result_reused', { tool: proxy.name, status: 'reused', isError: result.isError });
-      return undefined;
     }
     const invocation = {
       name: proxy.name,
@@ -976,6 +1186,25 @@ export class NativeQoderSession {
       status: 'dispatched',
     });
     return { kind: 'tool_call', invocation };
+  }
+
+  private deferredProxyRequests(proxyName: string): ProxyRequest[] {
+    if (!this.unmatchedProxyRequests) {
+      this.unmatchedProxyRequests = new Map();
+    }
+    let requests = this.unmatchedProxyRequests.get(proxyName);
+    if (!requests) {
+      requests = [];
+      this.unmatchedProxyRequests.set(proxyName, requests);
+    }
+    return requests;
+  }
+
+  private consumedRecoveredIds(): Set<string> {
+    if (!this.consumedRecoveredCallIds) {
+      this.consumedRecoveredCallIds = new Set();
+    }
+    return this.consumedRecoveredCallIds;
   }
 
   private clearPendingCall(callId: string): PendingCall | undefined {
@@ -1038,67 +1267,127 @@ export class NativeQoderSession {
     expectedInput: Record<string, unknown>,
     hasOtherSameProxyCalls: boolean,
   ): Promise<ProxyRequest | undefined> {
-    const unmatched = this.unmatchedProxyRequests?.get(proxyName);
-    const matchedIndex = unmatched?.findIndex((request) =>
-      sameToolInput(request.input, expectedInput)) ?? -1;
-    if (unmatched && matchedIndex >= 0) {
-      return unmatched.splice(matchedIndex, 1)[0];
+    const takeDeferredMatch = (): ProxyRequest | undefined => {
+      const unmatched = this.unmatchedProxyRequests?.get(proxyName);
+      if (!unmatched?.length) {
+        return undefined;
+      }
+      const matchedIndex = unmatched.findIndex((request) =>
+        sameToolInput(request.input, expectedInput));
+      return matchedIndex >= 0 ? unmatched.splice(matchedIndex, 1)[0] : undefined;
+    };
+
+    const deferredMatch = takeDeferredMatch();
+    if (deferredMatch) {
+      return deferredMatch;
     }
-    if (!hasOtherSameProxyCalls && unmatched?.length) {
-      const error = new Error(`Qoder native proxy "${proxyName}" returned arguments that do not match the pending tool call.`);
+
+    const handshakeTimeoutMs = this.sdkIdleTimeoutMs ?? DEFAULT_SDK_IDLE_TIMEOUT_MS;
+    const mismatchGraceMs = Math.max(
+      1,
+      Math.min(handshakeTimeoutMs, PROXY_CALLBACK_GRACE_MS),
+    );
+    let settled = false;
+    let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let rejectRace!: (reason?: unknown) => void;
+    const raceReject = new Promise<never>((_, reject) => {
+      rejectRace = reject;
+    });
+    void raceReject.catch(() => undefined);
+
+    const rejectMismatched = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      const error = new Error(
+        `Qoder native proxy "${proxyName}" returned arguments that do not match the pending tool call.`,
+      );
+      const unmatched = this.unmatchedProxyRequests?.get(proxyName) ?? [];
       for (const request of unmatched) {
         request.result.reject(error);
       }
       unmatched.length = 0;
-      throw error;
+      rejectRace(error);
+    };
+
+    const armMismatchGrace = (): void => {
+      if (graceTimer || settled) {
+        return;
+      }
+      graceTimer = setTimeout(rejectMismatched, mismatchGraceMs);
+    };
+
+    handshakeTimer = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      const seconds = Math.ceil(handshakeTimeoutMs / 1000);
+      const error = new Error(
+        `Qoder SDK did not dispatch native proxy "${proxyName}" within ${seconds} ${seconds === 1 ? 'second' : 'seconds'}. ` +
+        'The MCP callback may be missing; retry the request. ' +
+        'Increase qoderBridge.sdkIdleTimeoutMs if needed.',
+      );
+      this.log('proxy_timeout', {
+        proxy: proxyName,
+        status: 'timeout',
+        timeoutMs: handshakeTimeoutMs,
+        ...errorMetadata(error),
+      });
+      rejectRace(error);
+      void this.cancel(error.message).catch(() => undefined);
+    }, handshakeTimeoutMs);
+
+    if (
+      !hasOtherSameProxyCalls &&
+      (this.unmatchedProxyRequests?.get(proxyName)?.length ?? 0) > 0
+    ) {
+      armMismatchGrace();
     }
 
-    const handshakeTimeoutMs = this.sdkIdleTimeoutMs ?? DEFAULT_SDK_IDLE_TIMEOUT_MS;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => {
-        const seconds = Math.ceil(handshakeTimeoutMs / 1000);
-        const error = new Error(
-          `Qoder SDK did not dispatch native proxy "${proxyName}" within ${seconds} ${seconds === 1 ? 'second' : 'seconds'}. ` +
-          'The MCP callback may be missing; retry the request. ' +
-          'Increase qoderBridge.sdkIdleTimeoutMs if needed.',
-        );
-        this.log('proxy_timeout', {
-          proxy: proxyName,
-          status: 'timeout',
-          timeoutMs: handshakeTimeoutMs,
-          ...errorMetadata(error),
-        });
-        reject(error);
-        void this.cancel(error.message).catch(() => undefined);
-      }, handshakeTimeoutMs);
-    });
     try {
       const matchingRequest = (async (): Promise<ProxyRequest | undefined> => {
-        while (true) {
+        while (!settled) {
           const request = await queue.next();
-          if (!request || sameToolInput(request.input, expectedInput)) {
+          if (!request || settled) {
+            return undefined;
+          }
+          if (sameToolInput(request.input, expectedInput)) {
             return request;
           }
-          if (!hasOtherSameProxyCalls) {
-            const error = new Error(`Qoder native proxy "${proxyName}" returned arguments that do not match the pending tool call.`);
-            request.result.reject(error);
-            throw error;
+          // A callback can race ahead of the matching assistant tool_use event,
+          // or belong to a parallel call the SDK has not surfaced yet. Defer it
+          // and briefly wait for the matching callback instead of aborting.
+          const deferred = this.deferredProxyRequests(proxyName);
+          deferred.push(request);
+          if (deferred.length >= MAX_DEFERRED_PROXY_REQUESTS) {
+            rejectMismatched();
+            return undefined;
           }
-          const skipped = this.unmatchedProxyRequests?.get(proxyName) ?? [];
-          skipped.push(request);
-          this.unmatchedProxyRequests?.set(proxyName, skipped);
           this.log('proxy_input_deferred', {
             proxy: proxyName,
             status: 'deferred',
             inputKeyCount: Object.keys(request.input).length,
           });
+          if (!hasOtherSameProxyCalls) {
+            armMismatchGrace();
+            // Let timers and other queued callbacks run when a test/source keeps
+            // resolving immediately with unrelated requests.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
         }
+        return undefined;
       })();
-      return await Promise.race([matchingRequest, timeoutPromise]);
+      return await Promise.race([matchingRequest, raceReject]);
     } finally {
-      if (timeout) {
-        clearTimeout(timeout);
+      settled = true;
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+      }
+      if (graceTimer) {
+        clearTimeout(graceTimer);
       }
     }
   }

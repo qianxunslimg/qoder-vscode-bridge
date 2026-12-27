@@ -4,6 +4,9 @@ import test from 'node:test';
 import {
   buildModelQueryOptions,
   catalogToDescriptors,
+  formatBillingLabel,
+  formatTokenCount,
+  isModelFree,
   modelInfoToDescriptor,
 } from '../out/modelCatalog.js';
 import { descriptorToInformation } from '../out/modelInformation.js';
@@ -69,6 +72,65 @@ test('does not display a misleading zero price factor', () => {
   assert.equal(descriptor.priceFactor, undefined);
   assert.doesNotMatch(descriptor.detail ?? '', /0x/);
   assert.match(descriptor.detail ?? '', /free/);
+});
+
+test('preserves explicit maxInputTokens when the SDK omits maxOutputTokens', () => {
+  const descriptor = modelInfoToDescriptor({
+    value: 'frontier',
+    displayName: 'Frontier',
+    isEnabled: true,
+    maxInputTokens: 180_000,
+    availableContextWindows: [200_000, 400_000, 1_000_000],
+    defaultContextWindow: 200_000,
+  });
+
+  assert.ok(descriptor);
+  assert.equal(descriptor.maxOutputTokens, 8_192);
+  assert.equal(descriptor.maxContextWindow, 1_000_000);
+  assert.equal(descriptor.maxInputTokens, 180_000);
+});
+
+test('treats zero price factor and explicit free flag consistently', () => {
+  assert.equal(isModelFree({ priceFactor: 0 }), true);
+  assert.equal(isModelFree({ isFree: true }), true);
+  assert.equal(isModelFree({ isFree: true, priceFactor: 0.5 }), false);
+  assert.equal(formatBillingLabel({ priceFactor: 0 }), '免费（Qoder目录）');
+  assert.equal(formatBillingLabel({ isFree: true }), '免费（Qoder目录）');
+  assert.equal(formatBillingLabel({ priceFactor: 0.5 }), '0.5x');
+  assert.equal(formatBillingLabel({}), '计费未提供');
+  assert.equal(formatTokenCount(1_000_000), '1M');
+
+  const descriptor = modelInfoToDescriptor({
+    value: 'free-model',
+    displayName: 'Free model',
+    isEnabled: true,
+    priceFactor: 0,
+  });
+  assert.ok(descriptor);
+  assert.equal(descriptor.isFree, true);
+  assert.equal(descriptor.priceFactor, undefined);
+});
+
+test('supports an optional configured tool-calling cap without changing the default', () => {
+  const descriptor = {
+    id: 'qmodel',
+    name: 'Qmodel',
+    maxInputTokens: 100,
+    maxOutputTokens: 20,
+    imageInput: false,
+  };
+  assert.equal(descriptorToInformation(descriptor).capabilities.toolCalling, true);
+  assert.equal(
+    descriptorToInformation(descriptor, { maxTools: 32 }).capabilities.toolCalling,
+    32,
+  );
+  assert.equal(
+    descriptorToInformation(
+      { ...descriptor, toolCalling: false },
+      { maxTools: 32 },
+    ).capabilities.toolCalling,
+    false,
+  );
 });
 
 test('prefers a numeric credit factor when the catalog also marks a model free', () => {

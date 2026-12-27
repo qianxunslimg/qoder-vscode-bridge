@@ -1,7 +1,7 @@
 {
   "name": "qoder-vscode-bridge",
   "displayName": "Qoder Team Bridge for VS Code Chat",
-  "description": "An independent VS Code companion for Qoder Team and business accounts, bringing Qoder models to VS Code Chat where the official Qoder plugin is unavailable.",
+  "description": "An unofficial VS Code companion for Qoder Team and business accounts, bringing Qoder models into VS Code native Chat. International Qoder Team has no primary official VS Code native Chat plugin.",
   "version": "1.0.6",
   "publisher": "qianxunslimg",
   "icon": "media/icon.png",
@@ -137,7 +137,7 @@
         "qoderBridge.nativeToolLoop": {
           "type": "boolean",
           "default": true,
-          "description": "Delegate tools supplied by Copilot Chat to VS Code's native tool loop. Requests without host tools keep Qoder's internal text-only path."
+          "description": "Delegate tools supplied by Copilot Chat to VS Code's native tool loop. Requests without host tools explicitly disable Qoder SDK built-in tools."
         },
         "qoderBridge.nativeToolResultTimeoutMs": {
           "type": "number",
@@ -156,14 +156,14 @@
         "qoderBridge.debugLogging": {
           "type": "boolean",
           "default": true,
-          "description": "Write native bridge lifecycle diagnostics to the VS Code extension-host log. Only metadata and text lengths are recorded; prompts, file contents, paths, and tokens are omitted."
+          "description": "Write native bridge lifecycle diagnostics to the 'Qoder Bridge' OutputChannel. Only metadata and text lengths are recorded; prompts, file contents, paths, and tokens are omitted."
         },
         "qoderBridge.maxNativeTools": {
           "type": "number",
           "minimum": 8,
           "maximum": 128,
           "default": 91,
-          "description": "Maximum number of VS Code host tools exposed to one Qoder request. The default preserves the host's complete current tool set; lower values keep core coding tools first."
+          "description": "Maximum number of VS Code host tools exposed to one Qoder request. Selection is deterministic and keeps terminal and core coding tools first. When host tools exceed this limit, extras are truncated with a one-time warning per limit."
         },
         "qoderBridge.maxInlineReferenceChars": {
           "type": "number",

@@ -55,7 +55,14 @@ export class SdkProgressDeadline {
   }
 }
 
-/** Limit an idle wait without capping the duration of an active turn. */
+/**
+ * Limit an idle wait without capping the duration of an active turn.
+ *
+ * Promise.race only stops waiting for the SDK iterator; it cannot cancel an
+ * uncooperative next() call. Callers must abort the SDK query (or close it) via
+ * the AbortSignal and separate cleanup when a wait settles early. Timer and
+ * abort-listener cleanup always happens in finally.
+ */
 export async function waitForSdkMessage<T>(
   next: () => Promise<T>,
   timeoutMs: number,
@@ -87,36 +94,41 @@ export async function waitForSdkMessage<T>(
   }
 
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeout = setTimeout(() => {
-      const error = makeTimeout();
-      reject(error);
-      notifyTimeout(error);
-    }, timeoutMs);
-  });
   let onAbort: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_, reject) => {
-    if (!signal) {
-      return;
-    }
-    onAbort = () => {
-      const error = new Error('Qoder SDK wait cancelled.');
-      error.name = 'AbortError';
-      reject(error);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    if (signal.aborted) {
-      onAbort();
-    }
-  });
   try {
-    return await Promise.race([next(), timeoutPromise, abortPromise]);
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => {
+        timeout = undefined;
+        const error = makeTimeout();
+        reject(error);
+        notifyTimeout(error);
+      }, timeoutMs);
+    });
+    const abortPromise = new Promise<never>((_, reject) => {
+      if (!signal) {
+        return;
+      }
+      onAbort = () => {
+        const error = new Error('Qoder SDK wait cancelled.');
+        error.name = 'AbortError';
+        reject(error);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+      }
+    });
+    return await Promise.race(
+      signal ? [next(), timeoutPromise, abortPromise] : [next(), timeoutPromise],
+    );
   } finally {
-    if (timeout) {
+    if (timeout !== undefined) {
       clearTimeout(timeout);
+      timeout = undefined;
     }
     if (signal && onAbort) {
       signal.removeEventListener('abort', onAbort);
+      onAbort = undefined;
     }
   }
 }

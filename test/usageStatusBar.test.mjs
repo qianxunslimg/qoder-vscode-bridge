@@ -153,3 +153,92 @@ test('ignores a late response after disposal', async () => {
   await request;
   assert.equal(f.item.text, 'Qoder --');
 });
+
+test('hashes the token identity and aborts the in-flight request on dispose', async () => {
+  let signal;
+  const pending = deferred();
+  const provider = {
+    onDidChangeUsage() { return { dispose() {} }; },
+    fetchUsage(_token, _cwd, options) { signal = options?.signal; return pending.promise; },
+    getCachedUsage() { return undefined; },
+  };
+  const bar = new QoderUsageStatusBar(
+    { text: '', tooltip: '', show() {} },
+    provider,
+    { async get() { return 'token-a'; } },
+    () => '/workspace',
+  );
+  try {
+    bar.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(typeof bar.identity, 'string');
+    assert.equal(bar.identity.includes('token-a'), false);
+    assert.match(bar.identity, /[0-9a-f]{64}$/);
+    assert.ok(signal);
+    assert.equal(signal.aborted, false);
+    bar.dispose();
+    assert.equal(signal.aborted, true);
+    pending.resolve(null);
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    bar.dispose();
+  }
+});
+
+test('backs off exponentially on consecutive errors and resets after success', async () => {
+  const previousSetTimeout = globalThis.setTimeout;
+  const previousClearTimeout = globalThis.clearTimeout;
+  const delays = [];
+  globalThis.setTimeout = (_fn, delay) => {
+    delays.push(delay);
+    return { delay };
+  };
+  globalThis.clearTimeout = () => {};
+  let fail = true;
+  const provider = {
+    onDidChangeUsage() { return { dispose() {} }; },
+    async fetchUsage() {
+      if (fail) throw new Error('offline');
+      return { userType: 'enterprise', orgResourcePackage: { cap: 100, remaining: 50 } };
+    },
+    getCachedUsage() { return undefined; },
+  };
+  const bar = new QoderUsageStatusBar(
+    { text: '', tooltip: '', show() {} },
+    provider,
+    { async get() { return 'token-a'; } },
+    () => '/workspace',
+  );
+  const waitForDelayCount = async (count) => {
+    for (let attempt = 0; attempt < 50 && delays.length < count; attempt++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(delays.length, count);
+  };
+  try {
+    bar.start();
+    await waitForDelayCount(1);
+    assert.ok(delays[0] >= 60_000 && delays[0] < 66_000, `delay ${delays[0]}`);
+    await bar.refresh();
+    await waitForDelayCount(2);
+    assert.ok(delays[1] >= 120_000 && delays[1] < 132_000, `delay ${delays[1]}`);
+    await bar.refresh();
+    await waitForDelayCount(3);
+    assert.ok(delays[2] >= 240_000 && delays[2] < 264_000, `delay ${delays[2]}`);
+    await bar.refresh();
+    await waitForDelayCount(4);
+    assert.ok(delays[3] >= 600_000 && delays[3] < 660_000, `delay ${delays[3]}`);
+    await bar.refresh();
+    await waitForDelayCount(5);
+    assert.ok(delays[4] >= 600_000 && delays[4] < 660_000, `delay ${delays[4]}`);
+    fail = false;
+    await bar.refresh();
+    await waitForDelayCount(6);
+    assert.equal(delays[5], 300_000);
+  } finally {
+    bar.dispose();
+    globalThis.setTimeout = previousSetTimeout;
+    globalThis.clearTimeout = previousClearTimeout;
+  }
+});

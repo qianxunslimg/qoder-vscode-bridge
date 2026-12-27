@@ -5,7 +5,13 @@ import '../scripts/vscode-mock-require.cjs';
 
 const require = createRequire(import.meta.url);
 const vscode = require('vscode');
-const { inspectTodoState } = await import('../out/todoSync.js');
+const {
+  createTodoSyncCall,
+  inspectTodoState,
+  todoPromptContext,
+  todoSyncResult,
+  withoutTodoSync,
+} = await import('../out/todoSync.js');
 const { messagesToPrompt } = await import('../out/messageAdapter.js');
 const { QoderModelProvider } = await import('../out/provider.js');
 
@@ -236,6 +242,13 @@ test('accepts a successful clear and ignores malformed or explicitly failed snap
   for (const invalid of [
     [{ id: 1, title: 'Invalid status', status: 'done' }],
     [{ id: 1, title: 'Duplicate', status: 'completed' }, { id: 1, title: 'Duplicate', status: 'completed' }],
+    [{ id: 0, title: 'Invalid id', status: 'completed' }],
+    [{ id: 1, title: 'Bad\nTitle', status: 'completed' }],
+    Array.from({ length: 101 }, (_, index) => ({
+      id: index + 1,
+      title: `Task ${index + 1}`,
+      status: 'not-started',
+    })),
   ]) {
     assert.deepEqual(inspectTodoState([
       ...history(), assistantCall('qoder-native-invalid', invalid), toolResult('qoder-native-invalid'),
@@ -297,4 +310,106 @@ test('does not issue a final sync when the SDK errors or is cancelled', async ()
       assert.deepEqual(output, []);
     } finally { p.dispose(); }
   }
+});
+
+test('bounds oversized Todo context and returns no unbounded task prompt', () => {
+  const many = Array.from({ length: 30 }, (_, index) => ({
+    id: index + 1,
+    title: `Task ${index + 1} ${'detail '.repeat(80)}`.trim(),
+    status: 'completed',
+  }));
+  const bounded = todoPromptContext([user(envelope(many))]);
+  assert.ok(bounded.length <= 12_000);
+  assert.match(bounded, /- \[x\] Task 1 /);
+  assert.match(bounded, /more tasks omitted/);
+  assert.doesNotMatch(bounded, /Task 30 /);
+
+  const hugeBody = Array.from({ length: 40 }, (_, index) => ({
+    id: index + 1,
+    title: `Huge ${index + 1} ${'x'.repeat(900)}`,
+    status: 'not-started',
+  }));
+  assert.equal(todoPromptContext([user(envelope(hugeBody))]), '');
+
+  const paddedContext = `<context>${'x'.repeat(33_000)}<todoList>\n- [x] Too big\n</todoList></context><userRequest>Hello</userRequest>`;
+  assert.equal(todoPromptContext([user(paddedContext)]), '');
+});
+
+test('preserves message fields while removing Todo sync parts', () => {
+  const sync = createTodoSyncCall(finished, 'restore');
+  const onlySync = createTodoSyncCall(initial, 'finish');
+  const messages = [
+    {
+      role: vscode.LanguageModelChatMessageRole.User,
+      name: 'host-user',
+      content: [new vscode.LanguageModelTextPart('hello')],
+    },
+    {
+      role: vscode.LanguageModelChatMessageRole.Assistant,
+      name: 'qoder-assistant',
+      content: [new vscode.LanguageModelTextPart('Syncing.'), sync],
+    },
+    {
+      role: vscode.LanguageModelChatMessageRole.Assistant,
+      name: 'qoder-only-sync',
+      content: [onlySync],
+    },
+    toolResult(sync.callId),
+  ];
+
+  const cleaned = withoutTodoSync(messages);
+  assert.equal(cleaned.length, 2);
+  assert.equal(cleaned[0].role, vscode.LanguageModelChatMessageRole.User);
+  assert.equal(cleaned[0].name, 'host-user');
+  assert.equal(cleaned[1].role, vscode.LanguageModelChatMessageRole.Assistant);
+  assert.equal(cleaned[1].name, 'qoder-assistant');
+  assert.equal(cleaned[1].content.length, 1);
+  assert.ok(cleaned[1].content[0] instanceof vscode.LanguageModelTextPart);
+  assert.equal(cleaned[1].content[0].value, 'Syncing.');
+});
+
+test('ignores malformed Todo sync call ids and reports success accurately', () => {
+  const sync = createTodoSyncCall(finished, 'finish');
+  const ok = todoSyncResult([
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [sync] },
+    toolResult(sync.callId),
+  ]);
+  assert.deepEqual(ok, { phase: 'finish', success: true });
+
+  assert.deepEqual(todoSyncResult([
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [sync] },
+    toolResult(sync.callId, 'Error: No session resource available'),
+  ]), { phase: 'finish', success: false });
+
+  const malformedId = 'qoder-todo-sync-restore-not-a-uuid';
+  assert.equal(todoSyncResult([
+    assistantCall(malformedId, finished),
+    toolResult(malformedId),
+  ]), undefined);
+
+  const mismatched = createTodoSyncCall(finished, 'restore');
+  assert.equal(todoSyncResult([
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [sync] },
+    toolResult(mismatched.callId),
+  ]), undefined);
+});
+
+test('mixed callback messages do not overwrite a user Todo reset or envelope', () => {
+  const messages = [
+    ...history(),
+    user(envelope(initial)),
+    {
+      role: vscode.LanguageModelChatMessageRole.User,
+      content: [
+        new vscode.LanguageModelTextPart('Host tool completed.'),
+        new vscode.LanguageModelToolResultPart('qoder-native-other', [
+          new vscode.LanguageModelTextPart('ok'),
+        ]),
+      ],
+    },
+  ];
+  const state = inspectTodoState(messages);
+  assert.deepEqual(state.confirmed, finished);
+  assert.deepEqual(state.restore, finished);
+  assert.equal(state.writtenThisTurn, undefined);
 });

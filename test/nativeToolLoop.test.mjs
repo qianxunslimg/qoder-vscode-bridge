@@ -9,8 +9,11 @@ const require = createRequire(import.meta.url);
 const vscode = require('vscode');
 const {
   buildNativePrompt,
+  latestNativeToolResults,
   NativeQoderSession,
+  nativeToolAnnotationsFor,
   nativeToolInputShape,
+  nativeToolInputZodSchema,
   normalizeNativeToolInput,
   terminalNotificationToolResult,
 } = await import('../out/nativeToolLoop.js');
@@ -146,6 +149,15 @@ test('repairs a seconds-sized timeout before invoking the VS Code terminal', () 
     command: 'npm test',
     mode: 'sync',
     timeout: 900_000,
+  });
+  assert.deepEqual(normalizeNativeToolInput('run_in_terminal', {
+    command: 'npm test',
+    mode: 'sync',
+    timeout: 500,
+  }), {
+    command: 'npm test',
+    mode: 'sync',
+    timeout: 500,
   });
   assert.deepEqual(normalizeNativeToolInput('run_in_terminal', {
     command: 'npm test',
@@ -804,11 +816,11 @@ test('matches parallel callbacks by input when one proxy queues them out of orde
   assert.deepEqual(done, { kind: 'done' });
 });
 
-test('matches a proxy callback after Zod strips undeclared input fields', async () => {
+test('preserves undeclared proxy input fields with a passthrough schema', async () => {
   const proxyName = 'qoder_native_0_read_file';
   const proxyRequest = {
     proxyName,
-    input: { filePath: 'README.md' },
+    input: { filePath: 'README.md', undeclared: 'preserved' },
     result: {
       promise: Promise.resolve(),
       resolve() {},
@@ -829,7 +841,7 @@ test('matches a proxy callback after Zod strips undeclared input fields', async 
             type: 'tool_use',
             id: 'toolu_zod_strips_unknown',
             name: proxyName,
-            input: { filePath: 'README.md', undeclared: 'removed by Zod' },
+            input: { filePath: 'README.md', undeclared: 'preserved' },
           }],
         },
       };
@@ -862,8 +874,226 @@ test('matches a proxy callback after Zod strips undeclared input fields', async 
 
   const boundary = await session.consumeUntilBoundary({ report() {} });
   assert.equal(boundary.kind, 'tool_call');
-  assert.deepEqual(boundary.invocation.input, { filePath: 'README.md' });
+  assert.deepEqual(boundary.invocation.input, {
+    filePath: 'README.md',
+    undeclared: 'preserved',
+  });
   clearTimeout(session.pendingCalls.get(boundary.invocation.callId).timeout);
+});
+
+test('preserves common JSON Schema constraints in the native proxy schema', () => {
+  const schema = nativeToolInputZodSchema({
+    type: 'object',
+    properties: {
+      path: { type: 'string', minLength: 2, maxLength: 4, pattern: '^[a-z]+$' },
+      count: { type: 'integer', minimum: 1, maximum: 3 },
+      note: { type: ['string', 'null'] },
+      flag: { type: 'boolean' },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  });
+
+  assert.equal(schema.safeParse({ path: 'ab', count: 2, note: null }).success, true);
+  assert.equal(schema.safeParse({ path: 'ab', flag: true }).success, true);
+  assert.equal(schema.safeParse({ path: 'a' }).success, false);
+  assert.equal(schema.safeParse({ path: 'ABCDE' }).success, false);
+  assert.equal(schema.safeParse({ path: 'AB' }).success, false);
+  assert.equal(schema.safeParse({ path: 'ab', count: 4 }).success, false);
+  assert.equal(schema.safeParse({ path: 'ab', count: 0 }).success, false);
+  assert.equal(schema.safeParse({ path: 'ab', note: 5 }).success, false);
+  assert.equal(schema.safeParse({ path: 'ab', extra: true }).success, false);
+
+  const open = nativeToolInputZodSchema({
+    type: 'object',
+    properties: { path: { type: 'string' } },
+    required: ['path'],
+  });
+  const parsed = open.safeParse({ path: 'ab', extra: 'kept' });
+  assert.equal(parsed.success, true);
+  assert.equal(parsed.data.extra, 'kept');
+});
+
+test('marks known read-only tools as non-destructive', () => {
+  for (const name of [
+    'read_file',
+    'qoder_read_file',
+    'get_terminal_output',
+    'grep',
+    'grep_search',
+    'search',
+    'find_files',
+    'list_dir',
+    'list_files',
+    'glob',
+    'semantic_search',
+    'get_errors',
+    'view_file',
+  ]) {
+    assert.deepEqual(nativeToolAnnotationsFor(name), {
+      readOnlyHint: true,
+      destructiveHint: false,
+    }, name);
+  }
+  for (const name of ['run_in_terminal', 'replace_string_in_file', 'create_file']) {
+    const annotations = nativeToolAnnotationsFor(name);
+    assert.equal(annotations.readOnlyHint, false, name);
+    assert.equal(annotations.destructiveHint, true, name);
+  }
+});
+
+test('extracts all parallel native tool results from the newest message', () => {
+  const messages = [{
+    role: vscode.LanguageModelChatMessageRole.User,
+    content: [
+      new vscode.LanguageModelToolResultPart('qoder-native-a', [
+        new vscode.LanguageModelTextPart('FIRST'),
+      ]),
+      new vscode.LanguageModelToolResultPart('host-other', [
+        new vscode.LanguageModelTextPart('IGNORED'),
+      ]),
+      new vscode.LanguageModelToolResultPart('qoder-native-b', [
+        new vscode.LanguageModelTextPart('SECOND'),
+      ]),
+    ],
+  }];
+
+  assert.deepEqual(
+    latestNativeToolResults(messages).map((result) => ({
+      callId: result.callId,
+      text: result.text,
+    })),
+    [
+      { callId: 'qoder-native-a', text: 'FIRST' },
+      { callId: 'qoder-native-b', text: 'SECOND' },
+    ],
+  );
+});
+
+test('defers a racing parallel proxy callback and matches it after the current call', async () => {
+  const proxyName = 'qoder_native_0_read_file';
+  const secondRequest = {
+    proxyName,
+    input: { filePath: 'second.txt' },
+    result: { promise: Promise.resolve(), resolve() {}, reject() {} },
+  };
+  const firstRequest = {
+    proxyName,
+    input: { filePath: 'first.txt' },
+    result: { promise: Promise.resolve(), resolve() {}, reject() {} },
+  };
+  const callbacks = [secondRequest, firstRequest];
+  const session = Object.create(NativeQoderSession.prototype);
+  session.queuedToolCalls = [];
+  session.unmatchedProxyRequests = new Map();
+  session.sdkIdleTimeoutMs = 500;
+  session.nativeToolResultTimeoutMs = 1_000;
+  session.closed = false;
+  session.proxyTools = new Map([[proxyName, { name: 'read_file', proxyName }]]);
+  session.proxyRequests = new Map([
+    [proxyName, { async next() { return callbacks.shift() ?? new Promise(() => {}); } }],
+  ]);
+  session.seenToolCalls = new Set();
+  session.pendingCalls = new Map();
+
+  const first = await session.dispatchToolCall({
+    callId: 'toolu_race_1',
+    name: proxyName,
+    input: { filePath: 'first.txt' },
+  });
+  assert.equal(first.invocation.callId, 'qoder-native-toolu_race_1');
+  assert.deepEqual(first.invocation.input, { filePath: 'first.txt' });
+  clearTimeout(session.pendingCalls.get(first.invocation.callId).timeout);
+  session.pendingCalls.delete(first.invocation.callId);
+
+  const second = await session.dispatchToolCall({
+    callId: 'toolu_race_2',
+    name: proxyName,
+    input: { filePath: 'second.txt' },
+  });
+  assert.equal(second.invocation.callId, 'qoder-native-toolu_race_2');
+  assert.deepEqual(second.invocation.input, { filePath: 'second.txt' });
+  assert.equal(session.unmatchedProxyRequests.get(proxyName).length, 0);
+  clearTimeout(session.pendingCalls.get(second.invocation.callId).timeout);
+});
+
+test('consumes a recovered tool call once and discards mismatched or duplicate replays', async () => {
+  const proxyName = 'qoder_native_0_read_file';
+  const makeRequest = (filePath) => ({
+    proxyName,
+    input: { filePath },
+    result: { promise: Promise.resolve(), resolve() {}, reject() {} },
+  });
+  const callbacks = [
+    makeRequest('previous.txt'),
+    makeRequest('previous.txt'),
+    makeRequest('other.txt'),
+  ];
+  const session = Object.create(NativeQoderSession.prototype);
+  session.queuedToolCalls = [];
+  session.unmatchedProxyRequests = new Map();
+  session.sdkIdleTimeoutMs = 500;
+  session.nativeToolResultTimeoutMs = 1_000;
+  session.closed = false;
+  session.proxyTools = new Map([[proxyName, { name: 'read_file', proxyName }]]);
+  session.proxyRequests = new Map([
+    [proxyName, { async next() { return callbacks.shift() ?? new Promise(() => {}); } }],
+  ]);
+  session.seenToolCalls = new Set();
+  session.pendingCalls = new Map();
+  session.recoveredToolCall = {
+    invocation: {
+      callId: 'qoder-native-old',
+      name: 'read_file',
+      input: { filePath: 'previous.txt' },
+    },
+    result: { callId: 'qoder-native-old', text: 'OLD_RESULT', isError: false },
+  };
+
+  const reused = await session.dispatchToolCall({
+    callId: 'toolu_repeat',
+    name: proxyName,
+    input: { filePath: 'previous.txt' },
+  });
+  assert.equal(reused, undefined);
+  assert.equal(session.recoveredToolCall, undefined);
+  assert.equal(session.pendingCalls.size, 0);
+
+  // A duplicate replay must not reuse the recovery result a second time.
+  session.recoveredToolCall = {
+    invocation: {
+      callId: 'qoder-native-old',
+      name: 'read_file',
+      input: { filePath: 'previous.txt' },
+    },
+    result: { callId: 'qoder-native-old', text: 'OLD_RESULT', isError: false },
+  };
+  const duplicate = await session.dispatchToolCall({
+    callId: 'toolu_repeat_again',
+    name: proxyName,
+    input: { filePath: 'previous.txt' },
+  });
+  assert.equal(duplicate.invocation.callId, 'qoder-native-toolu_repeat_again');
+  clearTimeout(session.pendingCalls.get(duplicate.invocation.callId).timeout);
+  session.pendingCalls.delete(duplicate.invocation.callId);
+
+  session.recoveredToolCall = {
+    invocation: {
+      callId: 'qoder-native-old-2',
+      name: 'read_file',
+      input: { filePath: 'previous.txt' },
+    },
+    result: { callId: 'qoder-native-old-2', text: 'OLD_RESULT', isError: false },
+  };
+  const mismatched = await session.dispatchToolCall({
+    callId: 'toolu_other',
+    name: proxyName,
+    input: { filePath: 'other.txt' },
+  });
+  assert.equal(mismatched.invocation.callId, 'qoder-native-toolu_other');
+  assert.deepEqual(mismatched.invocation.input, { filePath: 'other.txt' });
+  assert.equal(session.recoveredToolCall, undefined);
+  clearTimeout(session.pendingCalls.get(mismatched.invocation.callId).timeout);
 });
 
 test('rejects a single proxy callback with mismatched arguments', async () => {

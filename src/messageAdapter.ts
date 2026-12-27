@@ -4,6 +4,7 @@ import { compactPromptEntries, type PromptEntry } from './promptPolicy.js';
 import { todoPromptContext } from './todoSync.js';
 import {
   imageDataFromUnknown,
+  isHiddenReasoningPart,
   renderActiveEditorReference,
   renderDataPart,
   renderUnknownPart,
@@ -39,14 +40,33 @@ type QoderContentBlock =
 function latestUserMessageIndex(
   messages: readonly vscode.LanguageModelChatRequestMessage[],
 ): number {
+  let mixedCallbackFallback = -1;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role === vscode.LanguageModelChatMessageRole.User &&
-        messages[index].content.length > 0 &&
-        !messages[index].content.some((part) => part instanceof vscode.LanguageModelToolResultPart)) {
+    const message = messages[index];
+    if (message.role !== vscode.LanguageModelChatMessageRole.User ||
+        message.content.length === 0) {
+      continue;
+    }
+    const hasToolResult = message.content.some(
+      (part) => part instanceof vscode.LanguageModelToolResultPart,
+    );
+    const hasUserContent = message.content.some(
+      (part) => !(part instanceof vscode.LanguageModelToolResultPart),
+    );
+    if (!hasUserContent) {
+      continue;
+    }
+    if (!hasToolResult) {
       return index;
     }
+    // A message that mixes text with a tool_result is still a host callback,
+    // not a brand-new user turn. Keep it only as a fallback for transcripts
+    // that have no earlier clean user message.
+    if (mixedCallbackFallback < 0) {
+      mixedCallbackFallback = index;
+    }
   }
-  return -1;
+  return mixedCallbackFallback;
 }
 
 export function hasImageInput(
@@ -88,6 +108,10 @@ function partToText(
   options: ReferenceRenderOptions,
   includeImage: boolean,
 ): string {
+  if (isHiddenReasoningPart(part)) {
+    return '';
+  }
+
   if (part instanceof vscode.LanguageModelTextPart) {
     return part.value;
   }
@@ -172,7 +196,11 @@ function recoveryToolContext(
 
   const calls = new Map<string, vscode.LanguageModelToolCallPart>();
   const results: vscode.LanguageModelToolResultPart[] = [];
-  for (const message of messages.slice(Math.max(0, latestUserIndex + 1))) {
+  const startIndex =
+    latestUserIndex >= 0 && latestUserIndex < messages.length - 1
+      ? latestUserIndex + 1
+      : 0;
+  for (const message of messages.slice(startIndex)) {
     for (const part of message.content) {
       if (message.role === vscode.LanguageModelChatMessageRole.Assistant && part instanceof vscode.LanguageModelToolCallPart) {
         calls.set(part.callId, part);
@@ -181,14 +209,40 @@ function recoveryToolContext(
       }
     }
   }
-  const maxChars = Math.max(0, Math.min(16_000, Math.floor((options.maxPromptChars ?? 48_000) / 3)));
+  const requestedPromptChars = options.maxPromptChars;
+  const promptChars = typeof requestedPromptChars === 'number' && Number.isFinite(requestedPromptChars)
+    ? requestedPromptChars
+    : 48_000;
+  const maxChars = Math.max(0, Math.min(16_000, Math.floor(promptChars / 3)));
+  const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+  const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
+  const safeHead = (text: string, size: number): string => {
+    if (size <= 0) return '';
+    let end = Math.min(size, text.length);
+    if (end > 0 && end < text.length &&
+        isHighSurrogate(text.charCodeAt(end - 1)) &&
+        isLowSurrogate(text.charCodeAt(end))) {
+      end -= 1;
+    }
+    return text.slice(0, end);
+  };
+  const safeTail = (text: string, size: number): string => {
+    if (size <= 0) return '';
+    let start = Math.max(0, text.length - size);
+    if (start > 0 && start < text.length &&
+        isHighSurrogate(text.charCodeAt(start - 1)) &&
+        isLowSurrogate(text.charCodeAt(start))) {
+      start += 1;
+    }
+    return text.slice(start);
+  };
   const boundedText = (text: string, limit: number): string => {
     if (text.length <= limit) return text;
     const marker = '\n[Some tool output omitted]\n';
-    if (limit <= marker.length) return text.slice(0, limit);
+    if (limit <= marker.length) return safeHead(text, limit);
     const retained = limit - marker.length;
     const head = Math.floor(retained * 0.4);
-    return text.slice(0, head) + marker + text.slice(-(retained - head));
+    return safeHead(text, head) + marker + safeTail(text, retained - head);
   };
   const entries = results.slice(-8).map((result) => {
     const call = calls.get(result.callId);

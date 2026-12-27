@@ -4,3 +4,5 @@ out/
 .vscode-test/
 .env
 .env.*
+.playwright-mcp/
+*.log

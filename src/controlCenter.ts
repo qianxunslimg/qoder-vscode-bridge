@@ -7,6 +7,11 @@ import {
 } from './config.js';
 import type { QoderModelProvider } from './provider.js';
 import type { QoderModelInformation } from './modelInformation.js';
+import {
+  formatBillingLabel,
+  formatTokenCount,
+  isModelFree,
+} from './modelCatalog.js';
 import { TokenStore } from './tokenStore.js';
 import {
   usageSnapshotFromInfo,
@@ -25,9 +30,9 @@ type SettingKey =
   | 'debugLogging';
 
 interface ControlCenterMessage {
-  readonly type?: string;
-  readonly key?: string;
-  readonly modelId?: string;
+  readonly type?: unknown;
+  readonly key?: unknown;
+  readonly modelId?: unknown;
   readonly value?: unknown;
 }
 
@@ -79,6 +84,7 @@ interface ModelSnapshot {
   readonly defaultEffort?: string;
   readonly supportsDisabled?: boolean;
   readonly priceFactor?: number;
+  readonly billingLabel?: string;
   readonly tags?: readonly string[];
   readonly override?: ModelOverride;
 }
@@ -109,12 +115,13 @@ function modelSnapshot(
     availableContextWindows: model.availableContextWindows,
     imageInput: model.capabilities.imageInput === true,
     isDefault: model.isDefault,
-    isFree: model.isFree,
+    isFree: isModelFree(model),
     isReasoning: model.isReasoning,
     efforts: model.efforts,
     defaultEffort: model.defaultEffort,
     supportsDisabled: model.supportsDisabled,
     priceFactor: model.priceFactor,
+    billingLabel: formatBillingLabel(model),
     tags: model.tags,
     override,
   };
@@ -147,19 +154,6 @@ function escapeHtml(value: string): string {
 
 function nonce(): string {
   return randomBytes(16).toString('base64');
-}
-
-function formatTokens(value: number | undefined): string {
-  if (value === undefined) {
-    return '未提供';
-  }
-  if (value >= 1_000_000 && value % 1_000_000 === 0) {
-    return `${value / 1_000_000}M`;
-  }
-  if (value >= 1_000 && value % 1_000 === 0) {
-    return `${value / 1_000}K`;
-  }
-  return `${value}`;
 }
 
 export class QoderControlCenter implements vscode.Disposable {
@@ -208,7 +202,7 @@ export class QoderControlCenter implements vscode.Disposable {
       this.latestState = undefined;
     }, undefined, this.context.subscriptions);
     this.panel.webview.onDidReceiveMessage(
-      (message: ControlCenterMessage) => this.handleMessage(message),
+      (message: unknown) => { void this.handleMessage(message); },
       undefined,
       this.context.subscriptions,
     );
@@ -252,8 +246,13 @@ export class QoderControlCenter implements vscode.Disposable {
       .catch(() => undefined);
   }
 
-  private async handleMessage(message: ControlCenterMessage): Promise<void> {
-    switch (message.type) {
+  private async handleMessage(raw: unknown): Promise<void> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return;
+    }
+    const message = raw as ControlCenterMessage;
+    const type = stringValue(message.type);
+    switch (type) {
       case 'ready':
         // Paint a local/fallback state first. Catalog and usage are fetched in
         // parallel afterwards, so the page and its buttons become usable at once.
@@ -294,16 +293,23 @@ export class QoderControlCenter implements vscode.Disposable {
       case 'openRepository':
         await vscode.env.openExternal(vscode.Uri.parse(GITHUB_REPOSITORY_URL));
         return;
-      case 'setSetting':
-        await this.saveSetting(() => this.updateSetting(message.key, message.value));
+      case 'setSetting': {
+        const key = stringValue(message.key);
+        if (!key) return;
+        await this.saveSetting(() => this.updateSetting(key, message.value));
         return;
-      case 'setModelSetting':
+      }
+      case 'setModelSetting': {
+        const modelId = stringValue(message.modelId);
+        const key = stringValue(message.key);
+        if (!modelId || !key) return;
         await this.saveSetting(() => this.updateModelSetting(
-          message.modelId,
-          message.key,
+          modelId,
+          key,
           message.value,
         ));
         return;
+      }
       default:
         return;
     }
@@ -406,7 +412,11 @@ export class QoderControlCenter implements vscode.Disposable {
       if (contextWindow === undefined || contextWindow <= 0) {
         return;
       }
-      current.contextWindow = Math.floor(contextWindow);
+      const normalizedContextWindow = Math.floor(contextWindow);
+      if (!await this.isAllowedContextWindow(modelId, normalizedContextWindow)) {
+        return;
+      }
+      current.contextWindow = normalizedContextWindow;
     } else {
       const effort = String(value);
       if (![
@@ -432,6 +442,30 @@ export class QoderControlCenter implements vscode.Disposable {
       overrides,
       vscode.ConfigurationTarget.Global,
     );
+  }
+
+  private async isAllowedContextWindow(
+    modelId: string,
+    contextWindow: number,
+  ): Promise<boolean> {
+    const provider = this.provider as Partial<QoderModelProvider>;
+    if (typeof provider.getCatalogSnapshot !== 'function') {
+      return true;
+    }
+    try {
+      const snapshot = await provider.getCatalogSnapshot(false, false);
+      const model = snapshot?.models?.find((candidate) => candidate.id === modelId);
+      const windows = model?.availableContextWindows?.filter(
+        (value) => typeof value === 'number' &&
+          Number.isFinite(value) && value > 0,
+      );
+      if (!windows || windows.length === 0) {
+        return true;
+      }
+      return windows.includes(contextWindow);
+    } catch {
+      return true;
+    }
   }
 
   private async state(allowNetwork = true): Promise<ControlCenterState> {
@@ -607,6 +641,8 @@ export class QoderControlCenter implements vscode.Disposable {
       "default-src 'none'",
       "style-src 'unsafe-inline'",
       `script-src 'nonce-${pageNonce}'`,
+      "base-uri 'none'",
+      "form-action 'none'",
     ].join('; ');
     return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -727,41 +763,43 @@ export class QoderControlCenter implements vscode.Disposable {
       button.textContent = loading ? '刷新中…' : (button.classList?.contains('primary') ? '刷新模型目录' : '刷新');
     });
     const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const formatTokenCount = (${formatTokenCount.toString()});
     const tokenLabel = (value) => {
       if (value === undefined || value === null) return '未提供';
-      if (value >= 1000000 && value % 1000000 === 0) return (value / 1000000) + 'M';
-      if (value >= 1000 && value % 1000 === 0) return (value / 1000) + 'K';
-      return String(value);
+      const numeric = Number(value);
+      return Number.isFinite(numeric) ? formatTokenCount(numeric) : String(value);
     };
     const option = (value, label, selected) => '<option value="' + escapeHtml(value) + '"' + (selected ? ' selected' : '') + '>' + escapeHtml(label) + '</option>';
     const setting = (key, value) => vscode.postMessage({ type: 'setSetting', key, value });
     const modelSetting = (modelId, key, value) => vscode.postMessage({ type: 'setModelSetting', modelId, key, value });
     const modelContextWindows = (model) => {
-      const values = [...new Set([...(model.availableContextWindows || []), ...(model.maxContextWindow ? [model.maxContextWindow] : []), ...(model.override?.contextWindow ? [model.override.contextWindow] : [])])];
+      const available = Array.isArray(model.availableContextWindows) ? model.availableContextWindows : [];
+      const values = [...new Set([...available, ...(model.maxContextWindow ? [model.maxContextWindow] : []), ...(model.override?.contextWindow ? [model.override.contextWindow] : [])])];
       return values.filter((value) => Number.isFinite(value) && value > 0).sort((a, b) => a - b);
     };
     const modelEfforts = (model) => {
-      const values = [...new Set([...(model.efforts || []), ...(model.defaultEffort ? [model.defaultEffort] : []), ...(model.supportsDisabled ? ['off'] : [])])];
+      const efforts = Array.isArray(model.efforts) ? model.efforts : [];
+      const values = [...new Set([...efforts, ...(model.defaultEffort ? [model.defaultEffort] : []), ...(model.supportsDisabled ? ['off'] : [])])];
       return values.filter((value) => value && value !== 'auto');
     };
     function renderModel(model) {
-      const efforts = model.efforts || [];
+      const efforts = Array.isArray(model.efforts) ? model.efforts : [];
       const contextWindows = modelContextWindows(model);
       const maxContext = model.maxContextWindow ?? contextWindows[contextWindows.length - 1];
       const selectedContext = model.override?.contextWindow ?? maxContext;
       const contextControl = contextWindows.length
-        ? '<label class="model-control"><span>上下文窗口</span><select data-model-setting="contextWindow" data-model-id="' + escapeHtml(model.id) + '">' + contextWindows.map((value) => option(String(value), value === maxContext ? '最大 ' + tokenLabel(value) : tokenLabel(value), selectedContext === value)).join('') + '</select></label>'
-        : '<label class="model-control"><span>上下文窗口</span><select disabled><option>模型默认</option></select></label>';
+        ? '<label class="model-control"><span>上下文窗口</span><select aria-label="上下文窗口" data-model-setting="contextWindow" data-model-id="' + escapeHtml(model.id) + '">' + contextWindows.map((value) => option(String(value), value === maxContext ? '最大 ' + tokenLabel(value) : tokenLabel(value), selectedContext === value)).join('') + '</select></label>'
+        : '<label class="model-control"><span>上下文窗口</span><select aria-label="上下文窗口" disabled><option>模型默认</option></select></label>';
       const effortValues = modelEfforts(model);
       const showEffort = Boolean(model.isReasoning || efforts.length || model.supportsDisabled);
       const selectedEffort = model.override?.reasoningEffort ?? 'auto';
       const defaultEffortLabel = model.defaultEffort ? '模型默认 (' + model.defaultEffort + ')' : '模型默认';
       const effortControl = showEffort
-        ? '<label class="model-control"><span>推理强度</span><select data-model-setting="reasoningEffort" data-model-id="' + escapeHtml(model.id) + '">' + option('auto', defaultEffortLabel, selectedEffort === 'auto') + effortValues.map((value) => option(value, value, selectedEffort === value)).join('') + '</select></label>'
+        ? '<label class="model-control"><span>推理强度</span><select aria-label="推理强度" data-model-setting="reasoningEffort" data-model-id="' + escapeHtml(model.id) + '">' + option('auto', defaultEffortLabel, selectedEffort === 'auto') + effortValues.map((value) => option(value, value, selectedEffort === value)).join('') + '</select></label>'
         : '';
       const facts = [
-        model.maxContextWindow ? '<span>最大上下文 <strong>' + tokenLabel(model.maxContextWindow) + '</strong></span>' : '<span>上下文 <strong>未提供</strong></span>',
-        '<span>最大输出 <strong>' + tokenLabel(model.maxOutputTokens) + '</strong></span>',
+        model.maxContextWindow ? '<span>最大上下文 <strong>' + escapeHtml(tokenLabel(model.maxContextWindow)) + '</strong></span>' : '<span>上下文 <strong>未提供</strong></span>',
+        '<span>最大输出 <strong>' + escapeHtml(tokenLabel(model.maxOutputTokens)) + '</strong></span>',
         model.isReasoning ? '<span>推理</span>' : '',
         model.imageInput ? '<span>视觉</span>' : '',
       ].filter(Boolean);
@@ -771,11 +809,13 @@ export class QoderControlCenter implements vscode.Disposable {
         (model.isDefault ? '<span class="model-status">服务端默认</span>' : '') + '</div>' +
         '<div class="model-meta">' + facts.join('') + '</div>' +
         '<div class="model-controls' + (effortControl ? '' : ' single') + '">' + contextControl + effortControl + '</div>' +
-        '<div class="model-footer"><span>计费 ' + escapeHtml(factorLabel(model)) + '</span><span>' + overrideLabel + '</span></div>' +
+        '<div class="model-footer"><span>计费 ' + escapeHtml(factorLabel(model)) + '</span><span>' + escapeHtml(overrideLabel) + '</span></div>' +
         '</article>';
     }
-    const numberLabel = (value) => value === undefined || value === null ? '未提供' : new Intl.NumberFormat('zh-CN').format(value);
-    const percentLabel = (value) => value === undefined || value === null ? '未提供' : (Number.isInteger(value) ? String(value) : value.toFixed(1)) + '%';
+    const numberLabel = (value) => typeof value === 'number' && Number.isFinite(value)
+      ? new Intl.NumberFormat('zh-CN').format(value) : '未提供';
+    const percentLabel = (value) => typeof value === 'number' && Number.isFinite(value)
+      ? (Number.isInteger(value) ? String(value) : value.toFixed(1)) + '%' : '未提供';
     const dateLabel = (value) => {
       if (value === undefined || value === null) return '';
       const date = new Date(value);
@@ -787,8 +827,9 @@ export class QoderControlCenter implements vscode.Disposable {
       return Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(date);
     };
     const factorLabel = (model) => {
+      if (typeof model.billingLabel === 'string' && model.billingLabel) return model.billingLabel;
       if (typeof model.priceFactor === 'number' && model.priceFactor > 0) return model.priceFactor.toFixed(2).replace(/0+$/, '').replace(/\\.$/, '') + 'x';
-      if (model.isFree) return '免费（Qoder目录）';
+      if (model.isFree || model.priceFactor === 0) return '免费（Qoder目录）';
       return '计费未提供';
     };
     const usageMarkup = (state) => {
@@ -797,22 +838,25 @@ export class QoderControlCenter implements vscode.Disposable {
         return '<div class="usage-empty">' + escapeHtml(state.usageMessage || '正在读取用量…') + '</div>';
       }
       const bucket = usage.primary;
-      const percent = Math.max(0, Math.min(100, bucket.percentage || 0));
+      const rawPercent = Number(bucket.percentage);
+      const percent = Number.isFinite(rawPercent) ? Math.max(0, Math.min(100, rawPercent)) : 0;
+      const percentNow = escapeHtml(String(Math.round(percent * 100) / 100));
       const secondary = usage.source !== 'organization' && usage.organization
-        ? '<span>组织剩余 <strong>' + numberLabel(usage.organization.remaining) + '</strong></span>'
+        ? '<span>组织剩余 <strong>' + escapeHtml(numberLabel(usage.organization.remaining)) + '</strong></span>'
         : '';
-      const expiry = dateLabel(usage.expiresAt)
-        ? '<span>方案到期 <strong>' + escapeHtml(dateLabel(usage.expiresAt)) + '</strong></span>'
+      const expiryLabel = dateLabel(usage.expiresAt);
+      const expiry = expiryLabel
+        ? '<span>方案到期 <strong>' + escapeHtml(expiryLabel) + '</strong></span>'
         : '';
       return '<div class="usage-layout">' +
         '<div class="usage-topline"><span class="usage-label">' + (usage.source === 'organization' ? '组织资源包' : '个人配额') + '</span>' +
-        '<div class="usage-stats"><span>总量 <strong>' + numberLabel(bucket.total) + '</strong> ' + escapeHtml(bucket.unit) + '</span><span>已用 <strong>' + numberLabel(bucket.used) + '</strong>（' + percentLabel(bucket.percentage) + '）</span><span>剩余 <strong>' + numberLabel(bucket.remaining) + '</strong> ' + escapeHtml(bucket.unit) + '</span></div></div>' +
-        '<div class="usage-progress"><span style="width:' + percent + '%"></span></div>' +
+        '<div class="usage-stats"><span>总量 <strong>' + escapeHtml(numberLabel(bucket.total)) + '</strong> ' + escapeHtml(bucket.unit) + '</span><span>已用 <strong>' + escapeHtml(numberLabel(bucket.used)) + '</strong>（' + escapeHtml(percentLabel(bucket.percentage)) + '）</span><span>剩余 <strong>' + escapeHtml(numberLabel(bucket.remaining)) + '</strong> ' + escapeHtml(bucket.unit) + '</span></div></div>' +
+        '<div class="usage-progress" role="progressbar" aria-label="Qoder 用量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percentNow + '"><span style="width:' + percentNow + '%"></span></div>' +
         '<div class="usage-meta"><span>方案 <strong>' + escapeHtml(usage.plan) + '</strong></span>' + expiry + secondary + '</div></div>';
     };
     function render(state) {
       currentState = state;
-      const config = state.config;
+      const config = state.config || {};
       const usageLoading = state.usageStatus === 'loading';
       const usageButtonLabel = usageLoading ? '读取中…' : (state.usageStatus === 'error' ? '重试' : '刷新');
       const usageStateLabel = usageLoading
@@ -822,11 +866,12 @@ export class QoderControlCenter implements vscode.Disposable {
           : state.usageStatus === 'error'
             ? '<span class="usage-state warn">读取失败，可重试</span>'
             : '';
-      const models = (state.models || []).filter((model) => {
-        const haystack = (model.name + ' ' + model.id + ' ' + (model.description || '')).toLowerCase();
+      const allModels = Array.isArray(state.models) ? state.models : [];
+      const models = allModels.filter((model) => {
+        const haystack = (String(model.name ?? '') + ' ' + String(model.id ?? '') + ' ' + String(model.description ?? '')).toLowerCase();
         return !query || haystack.includes(query.toLowerCase());
       });
-      const totalModels = (state.models || []).length;
+      const totalModels = allModels.length;
       const verified = state.patConfigured && state.loadedFromQoder && state.catalogStatus !== 'error';
       const connectionLabel = state.catalogStatus === 'loading' ? '验证中…'
         : !state.patConfigured ? '未配置'
@@ -836,11 +881,11 @@ export class QoderControlCenter implements vscode.Disposable {
       const focusedSearch = active?.dataset?.search === 'models';
       const selection = focusedSearch ? [active.selectionStart, active.selectionEnd] : undefined;
       document.getElementById('app').innerHTML =
-        '<section class="section account"><div class="account-title"><h2>账号</h2><span class="status"><span class="dot ' + (verified ? 'good' : '') + '"></span>' + connectionLabel + '</span></div>' +
+        '<section class="section account"><div class="account-title"><h2>账号</h2><span class="status"><span class="dot ' + (verified ? 'good' : '') + '"></span>' + escapeHtml(connectionLabel) + '</span></div>' +
           '<div class="actions"><button data-action="setPat">' + (state.patConfigured ? '更换 PAT' : '配置 PAT') + '</button>' + (state.patConfigured ? '<button class="danger" data-action="clearPat">清除 PAT</button>' : '') + '</div></section>' +
         (config.nativeToolLoop === false ? '<div class="notice warn">工具调用已关闭，可在高级设置中启用。</div>' : '') +
-        '<section class="section"><div class="section-head"><h2>用量</h2><div class="usage-actions">' + usageStateLabel + '<button class="usage-refresh" data-action="refreshUsage"' + (usageLoading ? ' disabled' : '') + '>' + usageButtonLabel + '</button></div></div>' + usageMarkup(state) + '</section>' +
-        '<section class="section"><div class="section-head"><h2>模型目录<span class="model-count">' + totalModels + ' 个</span></h2><div class="actions"><button data-action="refreshModels">刷新</button><input type="search" placeholder="搜索名称或 ID" value="' + escapeHtml(query) + '" data-search="models" /></div></div>' +
+        '<section class="section"><div class="section-head"><h2>用量</h2><div class="usage-actions">' + usageStateLabel + '<button class="usage-refresh" data-action="refreshUsage"' + (usageLoading ? ' disabled' : '') + '>' + escapeHtml(usageButtonLabel) + '</button></div></div>' + usageMarkup(state) + '</section>' +
+        '<section class="section"><div class="section-head"><h2>模型目录<span class="model-count">' + escapeHtml(String(totalModels)) + ' 个</span></h2><div class="actions"><button data-action="refreshModels">刷新</button><input type="search" aria-label="搜索模型名称或 ID" placeholder="搜索名称或 ID" value="' + escapeHtml(query) + '" data-search="models" /></div></div>' +
           (state.catalogStatus === 'loading' ? '<div class="catalog-state" role="status"><span class="spinner"></span> 正在读取模型目录…</div>' : state.catalogMessage ? '<div role="status" class="catalog-state' + (state.catalogStatus === 'error' ? ' warn' : '') + '">' + escapeHtml(state.catalogMessage) + '</div>' : '') +
           (models.length ? '<div class="models">' + models.map(renderModel).join('') + '</div>' : '<div class="empty">没有匹配的模型。</div>') +
         '</section>';

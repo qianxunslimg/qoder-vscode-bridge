@@ -7,7 +7,7 @@ import '../scripts/vscode-mock-require.cjs';
 const require = createRequire(import.meta.url);
 const vscode = require('vscode');
 const { hasImageInput, messagesToPrompt } = await import('../out/messageAdapter.js');
-const { imageDataFromUnknown } = await import('../out/referenceAdapter.js');
+const { imageDataFromUnknown, renderUnknownPart } = await import('../out/referenceAdapter.js');
 
 async function collect(iterable) {
   const messages = [];
@@ -476,4 +476,79 @@ test('historical references do not suppress the current editor selection', () =>
 
   const explicit = messagesToPrompt([current, older], options);
   assert.doesNotMatch(explicit, /CURRENT_SELECTION/);
+});
+
+test('ignores thinking and reasoning parts instead of leaking them as unknown input', () => {
+  class LanguageModelThinkingPart {
+    constructor(value) {
+      this.value = value;
+    }
+  }
+  const prompt = messagesToPrompt([
+    {
+      role: vscode.LanguageModelChatMessageRole.User,
+      name: undefined,
+      content: [
+        new vscode.LanguageModelTextPart('VISIBLE_ANSWER'),
+        { type: 'thinking', thinking: 'SECRET_THINKING' },
+        { type: 'reasoning', text: 'SECRET_REASONING' },
+        new LanguageModelThinkingPart('SECRET_CLASS'),
+      ],
+    },
+  ]);
+
+  assert.equal(typeof prompt, 'string');
+  assert.match(prompt, /VISIBLE_ANSWER/);
+  const body = prompt.slice(prompt.indexOf('[user]'));
+  assert.doesNotMatch(body, /SECRET_THINKING|SECRET_REASONING|SECRET_CLASS/);
+});
+
+test('bounds rendered unknown parts by maxInlineChars without splitting surrogate pairs', () => {
+  const raw = `prefix ${'😀'.repeat(2_000)}`;
+  const rendered = renderUnknownPart({ type: 'unknown', payload: raw }, { maxInlineChars: 101 });
+  assert.ok(rendered.length < 400);
+  assert.match(rendered, /已省略/);
+
+  const direct = renderUnknownPart(raw, { maxInlineChars: 101 });
+  assert.ok(direct.length < 400);
+  for (let index = 0; index < direct.length; index += 1) {
+    const code = direct.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = direct.charCodeAt(index + 1);
+      assert.ok(next >= 0xdc00 && next <= 0xdfff, `lone high surrogate at ${index}`);
+      index += 1;
+    } else {
+      assert.ok(!(code >= 0xdc00 && code <= 0xdfff), `lone low surrogate at ${index}`);
+    }
+  }
+});
+
+test('handles a mixed text and tool-result message when no clean user turn exists', async () => {
+  const id = 'qoder-native-mixed-only';
+  const messages = [
+    {
+      role: vscode.LanguageModelChatMessageRole.Assistant,
+      name: undefined,
+      content: [new vscode.LanguageModelToolCallPart(id, 'read_file', { filePath: 'a.txt' })],
+    },
+    {
+      role: vscode.LanguageModelChatMessageRole.User,
+      name: undefined,
+      content: [
+        new vscode.LanguageModelTextPart('CALLBACK_TASK'),
+        new vscode.LanguageModelDataPart(new Uint8Array([1, 2]), 'image/png'),
+        new vscode.LanguageModelToolResultPart(id, [new vscode.LanguageModelTextPart('READ_RESULT')]),
+      ],
+    },
+  ];
+
+  const prompt = messagesToPrompt(messages);
+  assert.notEqual(typeof prompt, 'string');
+  const [message] = await collect(prompt);
+  const content = message.message.content;
+  const text = content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
+  assert.match(text, /CALLBACK_TASK/);
+  assert.match(text, /READ_RESULT/);
+  assert.match(text, /read_file/);
+  assert.equal(content.filter((part) => part.type === 'image').length, 1);
 });

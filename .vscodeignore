@@ -9,4 +9,9 @@ eslint.config.*
 *.tsbuildinfo
 *.vsix
 README.md
+README.en.md
+docs/**
+.playwright-mcp/**
+out/**/*.js.map
 !node_modules/@qoder-ai/qoder-agent-sdk/dist/_worker/**
+node_modules/**/*.map

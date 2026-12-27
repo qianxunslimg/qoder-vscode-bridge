@@ -33,13 +33,36 @@ function normalizedMimeType(mimeType: string): string {
 }
 
 function maxInlineChars(options: ReferenceRenderOptions): number {
-  return Math.max(
-    0,
-    Math.min(
-      100_000,
-      Math.floor(options.maxInlineChars ?? DEFAULT_MAX_INLINE_REFERENCE_CHARS),
-    ),
-  );
+  const requested = options.maxInlineChars;
+  const limit = typeof requested === 'number' && Number.isFinite(requested)
+    ? requested
+    : DEFAULT_MAX_INLINE_REFERENCE_CHARS;
+  return Math.max(0, Math.min(100_000, Math.floor(limit)));
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function safeSliceEnd(text: string, end: number): number {
+  if (end <= 0) {
+    return 0;
+  }
+  if (end >= text.length) {
+    return text.length;
+  }
+  let cut = end;
+  if (
+    isHighSurrogate(text.charCodeAt(cut - 1)) &&
+    isLowSurrogate(text.charCodeAt(cut))
+  ) {
+    cut -= 1;
+  }
+  return cut;
 }
 
 function truncateText(text: string, limit: number): string {
@@ -50,7 +73,35 @@ function truncateText(text: string, limit: number): string {
   if (limit === 0) {
     return '[内容较大，已省略；请使用附加文件路径调用 read_file 读取。]';
   }
-  return `${normalized.slice(0, limit)}\n… [已省略 ${normalized.length - limit} 个字符；如需完整内容，请读取附加文件]`;
+  const end = safeSliceEnd(normalized, limit);
+  const omitted = normalized.length - end;
+  return `${normalized.slice(0, end)}\n… [已省略 ${omitted} 个字符；如需完整内容，请读取附加文件]`;
+}
+
+function reasoningLike(value: string): boolean {
+  return /(?:thinking|reasoning|thought)/i.test(value);
+}
+
+/** Detects hidden reasoning/thinking content parts across VS Code API shapes. */
+export function isHiddenReasoningPart(part: unknown): boolean {
+  if (typeof part !== 'object' || part === null) {
+    return false;
+  }
+  const constructorName = (part as { constructor?: { name?: unknown } }).constructor?.name;
+  if (typeof constructorName === 'string' && reasoningLike(constructorName)) {
+    return true;
+  }
+  const object = objectValue(part);
+  if (!object) {
+    return false;
+  }
+  for (const key of ['type', 'kind']) {
+    const value = object[key];
+    if (typeof value === 'string' && reasoningLike(value)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function decodeUtf8(data: Uint8Array): string {
@@ -487,17 +538,23 @@ export function renderUnknownPart(
   part: unknown,
   options: ReferenceRenderOptions = {},
 ): string {
+  if (isHiddenReasoningPart(part)) {
+    return '';
+  }
+  const limit = maxInlineChars(options);
   if (typeof part === 'string') {
-    return part;
+    return truncateText(part, limit);
   }
   const structured = formatStructuredData(part, options);
   if (structured) {
-    return structured;
+    return truncateText(structured, limit);
   }
 
+  let serialized: string;
   try {
-    return JSON.stringify(part) ?? String(part);
+    serialized = JSON.stringify(part) ?? String(part);
   } catch {
-    return String(part);
+    serialized = String(part);
   }
+  return truncateText(serialized, limit);
 }

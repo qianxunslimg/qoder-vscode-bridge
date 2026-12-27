@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { selectNativeTools } from '../out/nativeToolPolicy.js';
+import { selectNativeTools, selectNativeToolsWithReport } from '../out/nativeToolPolicy.js';
 
 test('caps optional host tools while retaining core coding tools', () => {
   const optional = Array.from({ length: 60 }, (_, index) => ({
@@ -99,4 +99,77 @@ test('keeps qoder_read_file when the host has no native read_file', () => {
   ], 91);
 
   assert.deepEqual(selected.map((tool) => tool.name), ['qoder_read_file']);
+});
+
+function assertWellFormedUtf16(text) {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      assert.ok(next >= 0xdc00 && next <= 0xdfff, `lone high surrogate at ${index}`);
+      index += 1;
+    } else {
+      assert.ok(!(code >= 0xdc00 && code <= 0xdfff), `lone low surrogate at ${index}`);
+    }
+  }
+}
+
+test('reports dropped tools and never drops core tools ahead of optional tools', () => {
+  const optional = Array.from({ length: 5 }, (_, index) => ({
+    name: `optional_${index}`,
+    description: 'optional provider tool',
+  }));
+  const report = selectNativeToolsWithReport([
+    ...optional,
+    { name: 'run_in_terminal', description: 'Run a command.' },
+    { name: 'read_file', description: 'Read a file.' },
+    { name: 'run_in_terminal', description: 'duplicate' },
+  ], 3);
+
+  assert.equal(report.limit, 3);
+  assert.equal(report.totalCount, 7);
+  assert.equal(report.selected.length, 3);
+  assert.equal(report.coreDropped, false);
+  assert.equal(report.droppedCount, 4);
+  assert.deepEqual(report.selected.map((tool) => tool.name), [
+    'run_in_terminal',
+    'read_file',
+    'optional_0',
+  ]);
+  assert.deepEqual(report.droppedNames, [
+    'optional_1',
+    'optional_2',
+    'optional_3',
+    'optional_4',
+  ]);
+});
+
+test('flags coreDropped when the limit is smaller than the core tool set', () => {
+  const report = selectNativeToolsWithReport([
+    { name: 'read_file', description: 'Read a file.' },
+    { name: 'grep_search', description: 'Search files.' },
+    { name: 'run_in_terminal', description: 'Run a command.' },
+    { name: 'optional_0', description: 'Optional.' },
+  ], 2);
+
+  assert.equal(report.selected.length, 2);
+  assert.equal(report.coreDropped, true);
+  assert.equal(report.droppedCount, 2);
+  assert.deepEqual(report.selected.map((tool) => tool.name), [
+    'run_in_terminal',
+    'read_file',
+  ]);
+  assert.deepEqual(report.droppedNames, ['grep_search', 'optional_0']);
+});
+
+test('truncates long descriptions without splitting UTF-16 surrogate pairs', () => {
+  const longDescription = `header ${'😀'.repeat(5_000)}`;
+  const [tool] = selectNativeTools([{
+    name: 'emoji_tool',
+    description: longDescription,
+  }], 1);
+
+  assert.ok(tool.description.length <= 4096);
+  assertWellFormedUtf16(tool.description);
+  assert.match(tool.description, /…/);
 });

@@ -8,7 +8,7 @@ import {
   type UsageInfo,
 } from '@qoder-ai/qoder-agent-sdk';
 import { QoderActivityTracker } from './activity.js';
-import { readConfig } from './config.js';
+import { DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS, readConfig } from './config.js';
 import { BridgeDiagnostics, errorMetadata, type DiagnosticWriter } from './diagnostics.js';
 import {
   buildModelQueryOptions,
@@ -39,8 +39,9 @@ import {
   type NativeSessionBoundary,
 } from './nativeToolLoop.js';
 import {
-  selectNativeTools,
+  selectNativeToolsWithReport,
   type NativeToolDescriptor,
+  type NativeToolSelectionReport,
 } from './nativeToolPolicy.js';
 import { SdkProgressDeadline, waitForSdkMessage } from './sdkIdleTimeout.js';
 import { TokenStore } from './tokenStore.js';
@@ -54,6 +55,7 @@ import {
 const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
 const FALLBACK_CACHE_TTL_MS = 5 * 1000;
 const USAGE_CACHE_TTL_MS = 30 * 1000;
+export const MAX_NATIVE_SESSIONS = 16;
 // Without host tools there is no VS Code approval boundary. Keep this path
 // text-only even if the SDK or local Qoder settings offer built-in tools.
 export const TEXT_ONLY_FALLBACK_TOOL_POLICY = {
@@ -163,6 +165,8 @@ export interface QoderCatalogSnapshot {
 interface TrackedNativeSession {
   readonly session: NativeQoderSession;
   readonly invocation: NativeToolInvocation;
+  readonly storedAt: number;
+  readonly ttlMs: number;
 }
 
 interface UsageCacheEntry {
@@ -173,6 +177,7 @@ interface UsageCacheEntry {
 
 function deduplicateModels(
   descriptors: readonly QoderModelDescriptor[],
+  maxTools?: number,
 ): QoderModelInformation[] {
   const seen = new Set<string>();
   const models: QoderModelInformation[] = [];
@@ -181,7 +186,7 @@ function deduplicateModels(
       continue;
     }
     seen.add(descriptor.id);
-    models.push(descriptorToInformation(descriptor));
+    models.push(descriptorToInformation(descriptor, { maxTools }));
   }
   return models;
 }
@@ -209,6 +214,109 @@ function resultError(message: SDKResultMessage): string {
   return message.errors.join('\n') || 'Qoder returned an execution error.';
 }
 
+export function cancellationError(message: string): Error {
+  const runtime = vscode as unknown as {
+    CancellationError?: new (message?: string) => unknown;
+  };
+  const CancellationErrorCtor = runtime.CancellationError;
+  if (typeof CancellationErrorCtor === 'function') {
+    try {
+      const error = new CancellationErrorCtor(message);
+      if (error instanceof Error) {
+        if (error.name === 'Error') {
+          try {
+            error.name = 'CancellationError';
+          } catch {
+            // Keep the host error if the name is read-only.
+          }
+        }
+        if (error.message !== message) {
+          try {
+            error.message = message;
+          } catch {
+            // Keep the host's cancellation message if it is read-only.
+          }
+        }
+        return error;
+      }
+    } catch {
+      // Fall through to a plain Error on partially mocked hosts.
+    }
+  }
+  const error = new Error(message);
+  error.name = 'CancellationError';
+  return error;
+}
+
+type LanguageModelThinkingPartConstructor =
+  new (value: string) => vscode.LanguageModelResponsePart;
+
+function languageModelThinkingPartConstructor():
+  | LanguageModelThinkingPartConstructor
+  | undefined {
+  const runtime = vscode as unknown as { LanguageModelThinkingPart?: unknown };
+  return typeof runtime.LanguageModelThinkingPart === 'function'
+    ? runtime.LanguageModelThinkingPart as LanguageModelThinkingPartConstructor
+    : undefined;
+}
+
+/** Runtime probe for hosts newer than @types/vscode 1.106. */
+export function supportsLanguageModelThinkingPart(): boolean {
+  return languageModelThinkingPartConstructor() !== undefined;
+}
+
+/** Build a thinking part only when the host runtime exposes the constructor. */
+export function createLanguageModelThinkingPart(
+  value: string,
+): vscode.LanguageModelResponsePart | undefined {
+  const ThinkingPart = languageModelThinkingPartConstructor();
+  if (!ThinkingPart) {
+    return undefined;
+  }
+  try {
+    return new ThinkingPart(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Extract a raw SDK thinking delta; callers decide whether to display it. */
+export function thinkingDelta(message: SDKMessage): string | undefined {
+  if (message.type !== 'stream_event') {
+    return undefined;
+  }
+  const event = message.event as {
+    delta?: { type?: string; thinking?: string; text?: string };
+  };
+  if (event.delta?.type !== 'thinking_delta') {
+    return undefined;
+  }
+  if (typeof event.delta.thinking === 'string') {
+    return event.delta.thinking;
+  }
+  return typeof event.delta.text === 'string' ? event.delta.text : undefined;
+}
+
+/**
+ * Text-only thinking hook reserved for Wave 2 wiring once VS Code 1.146
+ * confirms LanguageModelThinkingPart. Older hosts safely return false.
+ */
+export function reportThinkingDelta(
+  progress: vscode.Progress<vscode.LanguageModelResponsePart>,
+  message: SDKMessage,
+): boolean {
+  const delta = thinkingDelta(message);
+  if (!delta) {
+    return false;
+  }
+  const part = createLanguageModelThinkingPart(delta);
+  if (!part) {
+    return false;
+  }
+  progress.report(part);
+  return true;
+}
+
 export class QoderModelProvider
   implements
     vscode.LanguageModelChatProvider<QoderModelInformation>,
@@ -229,6 +337,8 @@ export class QoderModelProvider
     | { readonly key: string; readonly promise: Promise<UsageInfo | null> }
     | undefined;
   private readonly nativeSessions = new Map<string, TrackedNativeSession>();
+  private readonly activeAbortControllers = new Set<AbortController>();
+  private readonly warnedToolThresholds = new Set<number>();
 
   public readonly onDidChangeLanguageModelChatInformation =
     this.changeEmitter.event;
@@ -254,9 +364,14 @@ export class QoderModelProvider
     this.cachedModels = undefined;
     this.cachedLoadedFromQoder = false;
     this.cacheExpiresAt = 0;
-    const loaded = await this.getModels(true);
-    this.changeEmitter.fire();
-    return loaded.loadedFromQoder;
+    try {
+      const loaded = await this.getModels(true);
+      return loaded.loadedFromQoder;
+    } finally {
+      if (!this.disposed) {
+        this.changeEmitter.fire();
+      }
+    }
   }
 
   /** Return the same live/fallback catalog exposed to VS Code's model picker. */
@@ -299,7 +414,14 @@ export class QoderModelProvider
     const promise = this.metadataSession.getUsageInfo(pat, cwd)
       .then(async (usage) => {
         const currentPat = await this.tokenStore.get();
-        if (this.disposed || generation !== this.metadataGeneration || pat !== currentPat) return null;
+        if (
+          this.disposed ||
+          generation !== this.metadataGeneration ||
+          this.metadataKey !== key ||
+          pat !== currentPat
+        ) {
+          return null;
+        }
         this.usageCache = { key, usage, fetchedAt: Date.now() };
         this.usageEmitter.fire();
         return usage;
@@ -350,11 +472,12 @@ export class QoderModelProvider
       );
     }
 
-    const abortController = new AbortController();
     const config = readConfig();
     const diagnostics = new BridgeDiagnostics(config.debugLogging, this.diagnosticWriter);
     diagnostics.event('request_started', { status: 'started', model: model.id });
-    if (token.isCancellationRequested) throw new Error('Qoder request cancelled.');
+    if (token.isCancellationRequested) {
+      throw cancellationError('Qoder request cancelled.');
+    }
     if (todoSync) {
       diagnostics.event('todo_sync_returned', { status: todoSync.phase, isError: !todoSync.success });
       if (todoSync.phase === 'finish') {
@@ -379,6 +502,7 @@ export class QoderModelProvider
     });
 
     const nativeToolResult = latestNativeToolResult(messages);
+    this.pruneNativeSessions();
     const trackedNativeSession = nativeToolResult
       ? this.nativeSessions.get(nativeToolResult.callId)
       : undefined;
@@ -395,7 +519,7 @@ export class QoderModelProvider
       if (!isNativeToolCallId(nativeToolResult.callId)) {
         throw new Error('Invalid Qoder native tool call id. Retry the request.');
       }
-      const tracked = trackedNativeSession;
+      const tracked = this.claimNativeSession(nativeToolResult.callId);
       if (tracked) {
         await this.continueNativeSession(
           tracked.session,
@@ -403,6 +527,7 @@ export class QoderModelProvider
           progress,
           token,
           diagnostics,
+          config.nativeToolResultTimeoutMs,
         );
         return;
       }
@@ -414,7 +539,7 @@ export class QoderModelProvider
     }
 
     if (config.nativeToolLoop) {
-      for (const tracked of this.nativeSessions.values()) {
+      for (const [callId, tracked] of [...this.nativeSessions.entries()]) {
         const terminalResult = terminalNotificationToolResult(
           messages,
           tracked.invocation,
@@ -430,12 +555,16 @@ export class QoderModelProvider
           isError: terminalResult.isError,
           boundary: 'terminal_notification',
         });
+        // Claim before awaiting so a concurrent request cannot continue the
+        // same native session twice.
+        this.nativeSessions.delete(callId);
         await this.continueNativeSession(
           tracked.session,
           terminalResult,
           progress,
           token,
           diagnostics,
+          config.nativeToolResultTimeoutMs,
         );
         return;
       }
@@ -447,6 +576,9 @@ export class QoderModelProvider
         diagnostics.event('todo_sync_requested', { status: 'restore', todoCount: todoState.restore.length });
         return;
       }
+      const report = selectNativeToolsWithReport(options.tools, config.maxNativeTools);
+      const nativeTools = report.selected;
+      this.reportNativeToolLimit(report, diagnostics);
       await this.startNativeSession(
         pat,
         workspaceFolder.uri.fsPath,
@@ -454,7 +586,7 @@ export class QoderModelProvider
         model.maxInputTokens,
         config,
         messages,
-        selectNativeTools(options.tools, config.maxNativeTools),
+        nativeTools,
         progress,
         token,
         diagnostics,
@@ -462,6 +594,8 @@ export class QoderModelProvider
       return;
     }
 
+    const abortController = new AbortController();
+    this.activeAbortControllers.add(abortController);
     let q: Query | undefined;
     let streamedText = false;
     let finalText = '';
@@ -536,6 +670,8 @@ export class QoderModelProvider
           if (delta) {
             streamedText = true;
             progress.report(new vscode.LanguageModelTextPart(delta));
+          } else {
+            reportThinkingDelta(progress, message);
           }
 
           if (isResult(message)) {
@@ -548,6 +684,14 @@ export class QoderModelProvider
             break;
           }
         }
+      } catch (error) {
+        if (this.disposed) {
+          throw cancellationError('Qoder provider disposed.');
+        }
+        if (token.isCancellationRequested) {
+          throw cancellationError('Qoder request cancelled.');
+        }
+        throw error;
       } finally {
         cancellation.dispose();
       }
@@ -559,6 +703,7 @@ export class QoderModelProvider
         progress.report(new vscode.LanguageModelTextPart(finalText));
       }
     } finally {
+      this.activeAbortControllers.delete(abortController);
       if (q) {
         let closeTimer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -587,12 +732,31 @@ export class QoderModelProvider
     this.disposed = true;
     this.metadataGeneration += 1;
     this.cachedModels = undefined;
+    this.cachedLoadedFromQoder = false;
+    this.cacheExpiresAt = 0;
+    this.inFlight = undefined;
     this.usageCache = undefined;
+    this.usageInFlight = undefined;
+    for (const controller of this.activeAbortControllers) {
+      try {
+        controller.abort();
+      } catch {
+        // Abort failures must not block cleanup.
+      }
+    }
+    this.activeAbortControllers.clear();
     this.changeEmitter.dispose();
     this.usageEmitter.dispose();
-    void this.metadataSession.close();
+    try {
+      void this.metadataSession.close().catch(() => undefined);
+    } catch {
+      // Metadata cleanup failures must not escape dispose().
+    }
     for (const tracked of this.nativeSessions.values()) {
-      void tracked.session.cancel('Qoder native tool provider disposed.');
+      this.cancelNativeSession(
+        tracked.session,
+        'Qoder native tool provider disposed.',
+      );
     }
     this.nativeSessions.clear();
   }
@@ -643,26 +807,38 @@ export class QoderModelProvider
     });
 
     const cancellation = token.onCancellationRequested(() => {
-      void session.cancel();
+      this.cancelNativeSession(
+        session,
+        'Qoder native tool request cancelled.',
+      );
     });
     try {
       if (token.isCancellationRequested) {
-        await session.cancel();
-        throw new Error('Qoder native tool request cancelled.');
+        await session.cancel().catch(() => undefined);
+        throw cancellationError('Qoder native tool request cancelled.');
       }
       const boundary = await session.start(progress);
-      this.trackNativeBoundary(session, boundary, progress, diagnostics);
+      this.trackNativeBoundary(
+        session,
+        boundary,
+        progress,
+        diagnostics,
+        config.nativeToolResultTimeoutMs,
+      );
       if (boundary.kind === 'done') {
-        await session.close();
+        await session.close().catch(() => undefined);
       }
     } catch (error) {
+      const failure = token.isCancellationRequested
+        ? cancellationError('Qoder native tool request cancelled.')
+        : error;
       diagnostics.event('native_session_error', {
         sessionId: session.sessionId,
         status: 'error',
-        ...errorMetadata(error),
+        ...errorMetadata(failure),
       });
-      await session.cancel();
-      throw error;
+      await session.cancel().catch(() => undefined);
+      throw failure;
     } finally {
       cancellation.dispose();
     }
@@ -674,6 +850,7 @@ export class QoderModelProvider
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
     token: vscode.CancellationToken,
     diagnostics: BridgeDiagnostics,
+    nativeToolResultTimeoutMs = DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
   ): Promise<void> {
     diagnostics.event('provider_continue', {
       sessionId: session.sessionId,
@@ -683,29 +860,41 @@ export class QoderModelProvider
       isError: result.isError,
     });
     const cancellation = token.onCancellationRequested(() => {
-      void session.cancel();
+      this.cancelNativeSession(
+        session,
+        'Qoder native tool request cancelled.',
+      );
     });
     try {
       if (token.isCancellationRequested) {
-        await session.cancel();
-        throw new Error('Qoder native tool request cancelled.');
+        await session.cancel().catch(() => undefined);
+        throw cancellationError('Qoder native tool request cancelled.');
       }
       const boundary = await session.continueWithToolResult(result, progress);
       this.removeNativeSession(session);
-      this.trackNativeBoundary(session, boundary, progress, diagnostics);
+      this.trackNativeBoundary(
+        session,
+        boundary,
+        progress,
+        diagnostics,
+        nativeToolResultTimeoutMs,
+      );
       if (boundary.kind === 'done') {
-        await session.close();
+        await session.close().catch(() => undefined);
       }
     } catch (error) {
+      const failure = token.isCancellationRequested
+        ? cancellationError('Qoder native tool request cancelled.')
+        : error;
       diagnostics.event('native_session_error', {
         sessionId: session.sessionId,
         callId: result.callId,
         status: 'error',
-        ...errorMetadata(error),
+        ...errorMetadata(failure),
       });
       this.removeNativeSession(session);
-      await session.cancel();
-      throw error;
+      await session.cancel().catch(() => undefined);
+      throw failure;
     } finally {
       cancellation.dispose();
     }
@@ -716,25 +905,157 @@ export class QoderModelProvider
     boundary: NativeSessionBoundary,
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
     diagnostics: BridgeDiagnostics,
+    nativeToolResultTimeoutMs = DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS,
   ): void {
-    if (boundary.kind === 'tool_call') {
-      progress.report(
-        new vscode.LanguageModelToolCallPart(
-          boundary.invocation.callId,
-          boundary.invocation.name,
-          boundary.invocation.input,
-        ),
-      );
-      diagnostics.event('tool_call_emitted', {
-        sessionId: session.sessionId,
-        callId: boundary.invocation.callId,
-        tool: boundary.invocation.name,
-        status: 'emitted',
-      });
-      this.nativeSessions.set(boundary.invocation.callId, {
-        session,
-        invocation: boundary.invocation,
-      });
+    if (boundary.kind !== 'tool_call') {
+      return;
+    }
+    progress.report(
+      new vscode.LanguageModelToolCallPart(
+        boundary.invocation.callId,
+        boundary.invocation.name,
+        boundary.invocation.input,
+      ),
+    );
+    diagnostics.event('tool_call_emitted', {
+      sessionId: session.sessionId,
+      callId: boundary.invocation.callId,
+      tool: boundary.invocation.name,
+      status: 'emitted',
+    });
+
+    const now = Date.now();
+    this.pruneNativeSessions(now);
+    const callId = boundary.invocation.callId;
+    const existing = this.nativeSessions.get(callId);
+    if (existing) {
+      this.nativeSessions.delete(callId);
+      if (existing.session !== session) {
+        this.closeNativeSessionSafely(existing.session);
+        diagnostics.event('native_session_replaced', {
+          callId,
+          sessionId: existing.session.sessionId,
+          status: 'replaced',
+        });
+      }
+    }
+    while (this.nativeSessions.size >= MAX_NATIVE_SESSIONS) {
+      if (!this.evictOldestNativeSession()) {
+        break;
+      }
+    }
+    this.nativeSessions.set(callId, {
+      session,
+      invocation: boundary.invocation,
+      storedAt: now,
+      ttlMs: nativeToolResultTimeoutMs,
+    });
+  }
+
+  private claimNativeSession(callId: string): TrackedNativeSession | undefined {
+    const tracked = this.nativeSessions.get(callId);
+    if (!tracked) {
+      return undefined;
+    }
+    this.nativeSessions.delete(callId);
+    return tracked;
+  }
+
+  private pruneNativeSessions(now = Date.now()): void {
+    for (const [callId, tracked] of [...this.nativeSessions.entries()]) {
+      const storedAt = typeof tracked.storedAt === 'number'
+        ? tracked.storedAt
+        : now;
+      const ttlMs = typeof tracked.ttlMs === 'number' &&
+          Number.isFinite(tracked.ttlMs) &&
+          tracked.ttlMs > 0
+        ? tracked.ttlMs
+        : DEFAULT_NATIVE_TOOL_RESULT_TIMEOUT_MS;
+      if (now - storedAt >= ttlMs) {
+        this.nativeSessions.delete(callId);
+        this.closeNativeSessionSafely(tracked.session);
+      }
+    }
+  }
+
+  private evictOldestNativeSession(): boolean {
+    let oldestCallId: string | undefined;
+    let oldestStoredAt = Number.POSITIVE_INFINITY;
+    for (const [callId, tracked] of this.nativeSessions) {
+      const storedAt = typeof tracked.storedAt === 'number'
+        ? tracked.storedAt
+        : 0;
+      if (storedAt < oldestStoredAt) {
+        oldestStoredAt = storedAt;
+        oldestCallId = callId;
+      }
+    }
+    if (oldestCallId === undefined) {
+      return false;
+    }
+    const tracked = this.nativeSessions.get(oldestCallId);
+    this.nativeSessions.delete(oldestCallId);
+    if (tracked) {
+      this.closeNativeSessionSafely(tracked.session);
+    }
+    return true;
+  }
+
+  private closeNativeSessionSafely(session: NativeQoderSession): void {
+    try {
+      void session.close().catch(() => undefined);
+    } catch {
+      // Session cleanup must not escape synchronously.
+    }
+  }
+
+  private cancelNativeSession(
+    session: NativeQoderSession,
+    reason: string,
+  ): void {
+    try {
+      void session.cancel(reason).catch(() => undefined);
+    } catch {
+      // Session cleanup must not surface as an unhandled rejection.
+    }
+  }
+
+  private reportNativeToolLimit(
+    report: NativeToolSelectionReport,
+    diagnostics: BridgeDiagnostics,
+  ): void {
+    if (report.droppedCount === 0) {
+      return;
+    }
+    if (this.warnedToolThresholds.has(report.limit)) {
+      return;
+    }
+    this.warnedToolThresholds.add(report.limit);
+    diagnostics.event('native_tools_truncated', {
+      status: 'warning',
+      toolCount: report.totalCount,
+      selectedCount: report.selected.length,
+      droppedCount: report.droppedCount,
+      coreDropped: report.coreDropped,
+      maxNativeTools: report.limit,
+    });
+    const coreNotice = report.coreDropped
+      ? ' Some core coding tools were also dropped because the limit is smaller than the core tool set.'
+      : '';
+    const windowLike = (vscode as unknown as {
+      window?: {
+        showWarningMessage?: (message: string) => unknown;
+      };
+    }).window;
+    if (windowLike && typeof windowLike.showWarningMessage === 'function') {
+      try {
+        void Promise.resolve(windowLike.showWarningMessage(
+          `Qoder: ${report.totalCount} host tools exceed qoderBridge.maxNativeTools (${report.limit}); ` +
+          `${report.selected.length} tools are exposed to Qoder.${coreNotice}`,
+        )).catch(() => undefined);
+      } catch {
+        // Warning UI is best effort.
+      }
     }
   }
 
@@ -752,10 +1073,15 @@ export class QoderModelProvider
   ): Promise<CatalogLoadResult> {
     const pat = await this.tokenStore.get();
     const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    this.selectMetadataAccount(pat && cwd ? `${cwd}\u0000${pat}` : undefined);
+    const key = pat && cwd ? `${cwd}\u0000${pat}` : undefined;
+    const maxNativeTools = readConfig().maxNativeTools;
+    this.selectMetadataAccount(key);
     const generation = this.metadataGeneration;
     if (this.disposed || !pat || !cwd) {
-      return { models: deduplicateModels(fallbackModelDescriptors()), loadedFromQoder: false };
+      return {
+        models: deduplicateModels(fallbackModelDescriptors(), maxNativeTools),
+        loadedFromQoder: false,
+      };
     }
     const now = Date.now();
     if (!force && this.cachedModels && now < this.cacheExpiresAt) {
@@ -767,7 +1093,8 @@ export class QoderModelProvider
 
     if (!allowNetwork) {
       return {
-        models: this.cachedModels ?? deduplicateModels(fallbackModelDescriptors()),
+        models: this.cachedModels ??
+          deduplicateModels(fallbackModelDescriptors(), maxNativeTools),
         loadedFromQoder: this.cachedModels ? this.cachedLoadedFromQoder : false,
       };
     }
@@ -776,12 +1103,29 @@ export class QoderModelProvider
       return this.inFlight;
     }
 
-    const promise = this.loadModels(pat, cwd)
+    const promise = this.loadModels(pat, cwd, maxNativeTools)
       .then(async (result) => {
         const currentPat = await this.tokenStore.get();
-        if (this.disposed || generation !== this.metadataGeneration ||
-            pat !== currentPat) {
-          return this.getModels(false, false);
+        const currentCwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        const currentKey = currentPat && currentCwd
+          ? `${currentCwd}\u0000${currentPat}`
+          : undefined;
+        if (this.disposed) {
+          return {
+            models: deduplicateModels(fallbackModelDescriptors(), maxNativeTools),
+            loadedFromQoder: false,
+          };
+        }
+        if (generation !== this.metadataGeneration ||
+            pat !== currentPat || key !== currentKey) {
+          this.selectMetadataAccount(currentKey);
+          return {
+            models: this.cachedModels ??
+              deduplicateModels(fallbackModelDescriptors(), maxNativeTools),
+            loadedFromQoder: this.cachedModels
+              ? this.cachedLoadedFromQoder
+              : false,
+          };
         }
         this.cachedModels = result.models;
         this.cachedLoadedFromQoder = result.loadedFromQoder;
@@ -800,7 +1144,7 @@ export class QoderModelProvider
   }
 
   private selectMetadataAccount(key: string | undefined): void {
-    if (key === this.metadataKey) return;
+    if (this.disposed || key === this.metadataKey) return;
     this.metadataKey = key;
     this.metadataGeneration += 1;
     this.cachedModels = undefined;
@@ -809,16 +1153,27 @@ export class QoderModelProvider
     this.inFlight = undefined;
     this.usageCache = undefined;
     this.usageInFlight = undefined;
-    void this.metadataSession.close();
+    try {
+      void this.metadataSession.close().catch(() => undefined);
+    } catch {
+      // Metadata cleanup failures must not break account switching.
+    }
   }
 
-  private async loadModels(pat: string, cwd: string): Promise<CatalogLoadResult> {
+  private async loadModels(
+    pat: string,
+    cwd: string,
+    maxNativeTools: number,
+  ): Promise<CatalogLoadResult> {
     try {
       const catalog = await this.metadataSession.getAvailableModels(
         pat,
         cwd,
       );
-      const models = deduplicateModels(catalogToDescriptors(catalog));
+      const models = deduplicateModels(
+        catalogToDescriptors(catalog),
+        maxNativeTools,
+      );
       if (models.length > 0) {
         return { models, loadedFromQoder: true };
       }
@@ -828,7 +1183,7 @@ export class QoderModelProvider
     }
 
     return {
-      models: deduplicateModels(fallbackModelDescriptors()),
+      models: deduplicateModels(fallbackModelDescriptors(), maxNativeTools),
       loadedFromQoder: false,
     };
   }

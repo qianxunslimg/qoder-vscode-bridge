@@ -55,3 +55,39 @@ test('error metadata excludes the error message body', () => {
   assert.match(lines[0], /"errorLength":/);
   assert.doesNotMatch(lines[0], /private\/file\.txt/);
 });
+
+test('records structured error codes and durations without leaking secrets', () => {
+  const lines = [];
+  const diagnostics = new BridgeDiagnostics(true, (line) => lines.push(line));
+
+  diagnostics.event('native_session_error', {
+    status: 'error',
+    errorCode: 'E_OFFLINE',
+    durationMs: 1234,
+    toolCount: 3,
+    maxNativeTools: 91,
+    callId: 'qoder-native-call-2',
+    token: 'pat-secret',
+    prompt: 'do not persist this prompt',
+    errorMessage: 'failed while reading /private/file.txt',
+  });
+
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /"errorCode":"E_OFFLINE"/);
+  assert.match(lines[0], /"durationMs":1234/);
+  assert.match(lines[0], /"toolCount":3/);
+  assert.match(lines[0], /"maxNativeTools":91/);
+  assert.match(lines[0], /"callId":"qoder-native-call-2"/);
+  assert.doesNotMatch(lines[0], /pat-secret|do not persist|private\/file\.txt/);
+});
+
+test('error metadata includes a safe structured error code', () => {
+  const error = Object.assign(
+    new Error('failed while reading /private/file.txt'),
+    { code: 'E_OFFLINE' },
+  );
+  const metadata = errorMetadata(error);
+  assert.equal(metadata.errorName, 'Error');
+  assert.equal(metadata.errorCode, 'E_OFFLINE');
+  assert.equal(metadata.errorLength, error.message.length);
+});

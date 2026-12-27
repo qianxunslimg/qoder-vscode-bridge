@@ -40,6 +40,46 @@ const CORE_TOOL_NAMES = new Set([
   'vscode_renameSymbol',
 ]);
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function surrogateSafeHead(text: string, maxChars: number): string {
+  if (maxChars <= 0) {
+    return '';
+  }
+  let end = Math.min(maxChars, text.length);
+  if (
+    end > 0 &&
+    end < text.length &&
+    isHighSurrogate(text.charCodeAt(end - 1)) &&
+    isLowSurrogate(text.charCodeAt(end))
+  ) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function surrogateSafeTail(text: string, maxChars: number): string {
+  if (maxChars <= 0) {
+    return '';
+  }
+  let start = Math.max(0, text.length - maxChars);
+  if (
+    start > 0 &&
+    start < text.length &&
+    isHighSurrogate(text.charCodeAt(start - 1)) &&
+    isLowSurrogate(text.charCodeAt(start))
+  ) {
+    start += 1;
+  }
+  return text.slice(start);
+}
+
 function compactDescription(name: string, description: string): string {
   const normalized = description.replace(/\s+/g, ' ').trim();
   const value = normalized || `Invoke the VS Code host tool ${name}.`;
@@ -49,14 +89,32 @@ function compactDescription(name: string, description: string): string {
   const omitted = ' … ';
   const head = Math.floor((MAX_TOOL_DESCRIPTION_CHARS - omitted.length) * 0.75);
   const tail = MAX_TOOL_DESCRIPTION_CHARS - omitted.length - head;
-  return value.slice(0, head).trimEnd() + omitted + value.slice(-tail).trimStart();
+  return (
+    surrogateSafeHead(value, head).trimEnd() +
+    omitted +
+    surrogateSafeTail(value, tail).trimStart()
+  );
 }
 
-/** Select a bounded, deterministic tool set while retaining core coding tools. */
-export function selectNativeTools(
+export interface NativeToolSelectionReport {
+  readonly selected: NativeToolDescriptor[];
+  readonly totalCount: number;
+  readonly droppedCount: number;
+  readonly droppedNames: string[];
+  readonly coreDropped: boolean;
+  readonly limit: number;
+}
+
+/**
+ * Select a bounded, deterministic tool set while retaining core coding tools.
+ * Core tools are always ordered ahead of optional tools; when the limit is too
+ * small to fit every core tool, the report makes that explicit instead of
+ * silently dropping trailing tools.
+ */
+export function selectNativeToolsWithReport(
   tools: readonly NativeToolDescriptor[] | undefined,
   limit: number,
-): NativeToolDescriptor[] {
+): NativeToolSelectionReport {
   const candidates = tools ?? [];
   // qoder_read_file was introduced as the first vertical-slice fallback. The
   // host read_file is strictly more capable in Agent mode because it can also
@@ -83,10 +141,34 @@ export function selectNativeTools(
     (CORE_TOOL_NAMES.has(candidate.name) ? core : optional).push(descriptor);
   }
 
-  const boundedLimit = Math.max(1, Math.floor(limit));
+  const boundedLimit = Number.isNaN(limit)
+    ? 1
+    : Number.isFinite(limit)
+      ? Math.max(1, Math.floor(limit))
+      : Number.MAX_SAFE_INTEGER;
   const terminal = core.filter((tool) =>
     tool.name === 'run_in_terminal' || tool.name === 'get_terminal_output');
   const otherCore = core.filter((tool) =>
     tool.name !== 'run_in_terminal' && tool.name !== 'get_terminal_output');
-  return [...terminal, ...otherCore, ...optional].slice(0, boundedLimit);
+  // All core tools (terminal first) precede optional tools so a small limit
+  // can never replace a core coding tool with an optional provider tool.
+  const ordered = [...terminal, ...otherCore, ...optional];
+  const selected = ordered.slice(0, boundedLimit);
+  const selectedNames = new Set(selected.map((tool) => tool.name));
+  const dropped = ordered.filter((tool) => !selectedNames.has(tool.name));
+  return {
+    selected,
+    totalCount: ordered.length,
+    droppedCount: dropped.length,
+    droppedNames: dropped.map((tool) => tool.name),
+    coreDropped: dropped.some((tool) => CORE_TOOL_NAMES.has(tool.name)),
+    limit: boundedLimit,
+  };
+}
+
+export function selectNativeTools(
+  tools: readonly NativeToolDescriptor[] | undefined,
+  limit: number,
+): NativeToolDescriptor[] {
+  return selectNativeToolsWithReport(tools, limit).selected;
 }

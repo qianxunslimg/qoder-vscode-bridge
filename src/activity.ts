@@ -201,21 +201,6 @@ function notice(message: string): string {
   return `**Qoder**：${message}\n\n`;
 }
 
-function planNotice(taskDescription?: string): string {
-  const task = taskDescription
-    ? `执行子任务：${taskDescription}`
-    : '按需调用工具并核对结果';
-  return [
-    '**Qoder**：执行计划',
-    '',
-    '1. 分析请求与上下文',
-    `2. ${task}`,
-    '3. 汇总结果并回复',
-    '',
-    '',
-  ].join('\n');
-}
-
 function redactSecrets(value: string): string {
   return value
     .replace(/\bpt-[A-Za-z0-9_-]+\b/g, '[redacted-token]')
@@ -286,12 +271,11 @@ export class QoderActivityTracker {
   private readonly detailedTools = new Set<string>();
   private readonly completedTools = new Set<string>();
   private readonly toolInputBuffers = new Map<string, string>();
+  private readonly blockToolIds = new Map<number, string>();
   private thinkingActive = false;
   private thinkingRound = 0;
   private lastProgressKey: string | undefined;
   private activeToolId: string | undefined;
-  private activeTaskDescription: string | undefined;
-  private planShown = false;
   private startedToolCount = 0;
   private completedToolCount = 0;
 
@@ -332,15 +316,22 @@ export class QoderActivityTracker {
     }
 
     const eventType = textValue(event.type);
+    const eventIndex =
+      typeof event.index === 'number' && Number.isFinite(event.index)
+        ? event.index
+        : undefined;
     if (eventType === 'content_block_start') {
       const block = objectValue(event.content_block);
       const blockType = textValue(block?.type);
       if (blockType === 'thinking') {
         this.startThinking(notices);
       } else if (blockType === 'tool_use') {
-        this.startTool(block, notices);
+        this.startTool(block, notices, eventIndex);
       } else if (blockType === 'text') {
         this.thinkingActive = false;
+      }
+      if (eventIndex !== undefined && blockType !== 'tool_use') {
+        this.blockToolIds.delete(eventIndex);
       }
       return;
     }
@@ -353,18 +344,21 @@ export class QoderActivityTracker {
 
       const partialJson =
         typeof delta?.partial_json === 'string' ? delta.partial_json : '';
-      if (!this.activeToolId || !partialJson) {
+      const toolId = eventIndex !== undefined
+        ? this.blockToolIds.get(eventIndex)
+        : this.activeToolId;
+      if (!toolId || !partialJson) {
         return;
       }
 
       const inputJson =
-        (this.toolInputBuffers.get(this.activeToolId) ?? '') + partialJson;
-      this.toolInputBuffers.set(this.activeToolId, inputJson);
+        (this.toolInputBuffers.get(toolId) ?? '') + partialJson;
+      this.toolInputBuffers.set(toolId, inputJson);
       try {
         const input = JSON.parse(inputJson) as unknown;
         this.reportToolDetail(
-          this.activeToolId,
-          this.toolNames.get(this.activeToolId) ?? '工具',
+          toolId,
+          this.toolNames.get(toolId) ?? '工具',
           input,
           notices,
         );
@@ -376,7 +370,23 @@ export class QoderActivityTracker {
 
     if (eventType === 'content_block_stop') {
       this.thinkingActive = false;
-      this.activeToolId = undefined;
+      if (eventIndex !== undefined) {
+        const toolId = this.blockToolIds.get(eventIndex);
+        this.blockToolIds.delete(eventIndex);
+        if (toolId) {
+          this.flushToolInputBuffer(toolId, notices);
+          this.toolInputBuffers.delete(toolId);
+          if (this.activeToolId === toolId) {
+            const remaining = [...this.blockToolIds.values()];
+            this.activeToolId = remaining.at(-1);
+          }
+        }
+      } else if (this.activeToolId) {
+        this.flushToolInputBuffer(this.activeToolId, notices);
+        this.toolInputBuffers.delete(this.activeToolId);
+        this.blockToolIds.clear();
+        this.activeToolId = undefined;
+      }
       return;
     }
 
@@ -412,19 +422,26 @@ export class QoderActivityTracker {
       return;
     }
     this.thinkingActive = true;
-    this.thinkingRound += 1;
-    if (this.thinkingRound === 1) {
+    const nextRound = Number.isFinite(this.thinkingRound)
+      ? this.thinkingRound + 1
+      : 1;
+    this.thinkingRound = nextRound;
+    if (nextRound <= 1) {
       notices.push(notice('正在分析请求……'));
       return;
     }
     notices.push(
       notice(
-        `思考摘要：第 ${this.thinkingRound} 轮，已完成 ${this.completedToolCount} 个工具，正在基于结果决定下一步……`,
+        `思考摘要：第 ${nextRound} 轮，已完成 ${this.completedToolCount} 个工具，正在基于结果决定下一步……`,
       ),
     );
   }
 
-  private startTool(block: JsonObject | undefined, notices: string[]): void {
+  private startTool(
+    block: JsonObject | undefined,
+    notices: string[],
+    blockIndex?: number,
+  ): void {
     if (!block) {
       return;
     }
@@ -433,11 +450,14 @@ export class QoderActivityTracker {
     const toolName = displayText(block.name, '未知工具').replace(/`/g, "'");
     this.toolNames.set(toolId, toolName);
     this.activeToolId = toolId;
+    if (blockIndex !== undefined) {
+      this.blockToolIds.set(blockIndex, toolId);
+    }
     this.thinkingActive = false;
     if (!this.startedTools.has(toolId)) {
       this.startedTools.add(toolId);
       this.startedToolCount += 1;
-      this.ensurePlan(notices);
+      this.toolInputBuffers.delete(toolId);
       const detail = toolDetail(toolName, block.input);
       if (detail) {
         this.detailedTools.add(toolId);
@@ -456,6 +476,24 @@ export class QoderActivityTracker {
     }
 
     this.reportToolDetail(toolId, toolName, block.input, notices);
+  }
+
+  private flushToolInputBuffer(toolId: string, notices: string[]): void {
+    const buffered = this.toolInputBuffers.get(toolId);
+    if (!buffered) {
+      return;
+    }
+    try {
+      const input = JSON.parse(buffered) as unknown;
+      this.reportToolDetail(
+        toolId,
+        this.toolNames.get(toolId) ?? '工具',
+        input,
+        notices,
+      );
+    } catch {
+      // Incomplete fragments cannot be rendered safely.
+    }
   }
 
   private reportToolDetail(
@@ -482,6 +520,14 @@ export class QoderActivityTracker {
     const failed = block.is_error === true;
     notices.push(toolResultNotice(toolName, failed, block.content));
     this.toolInputBuffers.delete(toolId);
+    for (const [blockIndex, mappedToolId] of this.blockToolIds) {
+      if (mappedToolId === toolId) {
+        this.blockToolIds.delete(blockIndex);
+      }
+    }
+    if (this.activeToolId === toolId) {
+      this.activeToolId = undefined;
+    }
   }
 
   private consumeSystemMessage(record: JsonObject, notices: string[]): void {
@@ -495,14 +541,9 @@ export class QoderActivityTracker {
         );
         break;
       case 'task_started':
-        this.activeTaskDescription = displayText(
-          record.description,
-          '执行子任务',
-        );
-        this.ensurePlan(notices);
         this.pushDistinct(
           `task:${displayText(record.task_id, 'unknown')}:started`,
-          `进度摘要：开始任务「${this.activeTaskDescription}」`,
+          `进度摘要：开始任务「${displayText(record.description, '执行子任务')}」`,
           notices,
         );
         break;
@@ -510,7 +551,6 @@ export class QoderActivityTracker {
         const summary = textValue(record.summary);
         const tool = textValue(record.last_tool_name);
         if (summary || tool) {
-          this.ensurePlan(notices);
           this.pushDistinct(
             `task:${displayText(record.task_id, 'unknown')}:${summary ?? tool}`,
             summary
@@ -522,7 +562,6 @@ export class QoderActivityTracker {
         break;
       }
       case 'task_notification':
-        this.ensurePlan(notices);
         this.pushDistinct(
           `task:${displayText(record.task_id, 'unknown')}:${subtype}:${record.status}`,
           `进度摘要：任务${record.status === 'completed' ? '完成' : '未完成'}：${displayText(record.summary, '子任务已结束')}`,
@@ -592,14 +631,6 @@ export class QoderActivityTracker {
         `执行未完成（${displayText(record.subtype, '未知原因')}），已完成 ${this.completedToolCount} 个工具。`,
       ),
     );
-  }
-
-  private ensurePlan(notices: string[]): void {
-    if (this.planShown) {
-      return;
-    }
-    this.planShown = true;
-    notices.push(planNotice(this.activeTaskDescription));
   }
 
   private pushDistinct(key: string, message: string, notices: string[]): void {

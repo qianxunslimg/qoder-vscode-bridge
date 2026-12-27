@@ -5,6 +5,7 @@ import {
   type Query,
   type UsageInfo,
 } from '@qoder-ai/qoder-agent-sdk';
+import { createHash } from 'node:crypto';
 import { holdSessionOpen } from './sdkSession.js';
 
 // Metadata requests should fail visibly instead of leaving the control center
@@ -77,7 +78,7 @@ export class QoderMetadataSession {
   }
 
   private ensureSession(pat: string, cwd: string): Promise<Query> {
-    const key = `${cwd}\u0000${pat}`;
+    const key = `${cwd}\u0000${createHash('sha256').update(pat).digest('hex')}`;
     if (this.connection?.key === key) return this.connection.ready;
     void this.close();
     const session = query({

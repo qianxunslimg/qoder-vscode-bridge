@@ -63,7 +63,17 @@ jobs:
           fi
           echo "vsix=${vsix}" >> "${GITHUB_OUTPUT}"
 
+      - name: Generate SHA256SUMS
+        shell: bash
+        env:
+          VSIX: ${{ steps.asset.outputs.vsix }}
+        run: |
+          sha256sum "${VSIX}" > SHA256SUMS
+          test -s SHA256SUMS
+          cat SHA256SUMS
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/publish-release.sh "${{ steps.asset.outputs.vsix }}"
+          VSIX: ${{ steps.asset.outputs.vsix }}
+        run: bash .github/scripts/publish-release.sh "${VSIX}"

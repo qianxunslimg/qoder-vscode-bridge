@@ -41,7 +41,6 @@ test('reports tool start and completion without exposing tool input', () => {
       },
     }),
     [
-      '**Qoder**：执行计划\n\n1. 分析请求与上下文\n2. 按需调用工具并核对结果\n3. 汇总结果并回复\n\n',
       '**Qoder**：进度摘要：步骤 1，调用工具 `Bash`……\n\n',
     ],
   );
@@ -307,7 +306,6 @@ test('reports task progress and result turns', () => {
       description: 'Inspect the workspace',
     }),
     [
-      '**Qoder**：执行计划\n\n1. 分析请求与上下文\n2. 执行子任务：Inspect the workspace\n3. 汇总结果并回复\n\n',
       '**Qoder**：进度摘要：开始任务「Inspect the workspace」\n\n',
     ],
   );
@@ -352,4 +350,52 @@ test('marks the runtime boundary so startup latency is visible', () => {
     }),
     ['**Qoder**：运行时已启动，当前模型：Auto\n\n'],
   );
+});
+
+test('tracks interleaved tool input buffers per content-block index', () => {
+  const tracker = new QoderActivityTracker();
+  tracker.consume({
+    type: 'stream_event',
+    event: {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'tool_use', id: 'tool-a', name: 'Bash', input: {} },
+    },
+  });
+  tracker.consume({
+    type: 'stream_event',
+    event: {
+      type: 'content_block_start',
+      index: 1,
+      content_block: { type: 'tool_use', id: 'tool-b', name: 'read_file', input: {} },
+    },
+  });
+
+  assert.deepEqual(tracker.consume({
+    type: 'stream_event',
+    event: {
+      type: 'content_block_delta',
+      index: 1,
+      delta: { type: 'input_json_delta', partial_json: '{"file_path":"second.ts"}' },
+    },
+  }), ['**Qoder**：操作：处理文件 `second.ts`\n\n']);
+
+  assert.deepEqual(tracker.consume({
+    type: 'stream_event',
+    event: {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'input_json_delta', partial_json: '{"command":"ls -la"}' },
+    },
+  }), ['**Qoder**：操作：执行命令 `ls -la`\n\n']);
+
+  // Stopping a block flushes and clears only that block's buffer.
+  assert.deepEqual(tracker.consume({
+    type: 'stream_event',
+    event: { type: 'content_block_stop', index: 0 },
+  }), []);
+  assert.deepEqual(tracker.consume({
+    type: 'stream_event',
+    event: { type: 'content_block_stop', index: 1 },
+  }), []);
 });

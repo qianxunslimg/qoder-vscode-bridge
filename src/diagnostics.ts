@@ -14,12 +14,22 @@ const SAFE_STRING_FIELDS = new Set([
   'status',
   'reasonCode',
   'errorName',
+  'errorCode',
   'model',
   'boundary',
   'sessionId',
 ]);
 
-const OMITTED_FIELD_PATTERN = /(?:path|uri|token|secret|prompt|cwd|file)/i;
+const SAFE_NUMBER_FIELDS = new Set([
+  'durationMs',
+  'timeoutMs',
+  'maxNativeTools',
+  'limit',
+  'statusCode',
+  'attempt',
+]);
+
+const OMITTED_FIELD_PATTERN = /(?:path|uri|token|secret|prompt|cwd|file|\bpat\b)/i;
 const LENGTH_FIELD_PATTERN = /(?:text|content|input|output|error|reason)/i;
 
 export interface DiagnosticFields {
@@ -36,6 +46,16 @@ function safeFields(fields: DiagnosticFields): Record<string, unknown> {
       result[key] = value;
       continue;
     }
+    if (key === 'callId' &&
+        (typeof value === 'string' || typeof value === 'number')) {
+      result[key] = value;
+      continue;
+    }
+    if (key === 'errorCode' &&
+        typeof value === 'number' && Number.isFinite(value)) {
+      result[key] = value;
+      continue;
+    }
     if (key === 'text' || key === 'content' || key === 'input' || key === 'output') {
       if (typeof value === 'string') {
         result[`${key}Length`] = value.length;
@@ -47,8 +67,12 @@ function safeFields(fields: DiagnosticFields): Record<string, unknown> {
       continue;
     }
     if (
-      (key === 'callId' || key.endsWith('Count') || key.endsWith('Length') || key.endsWith('Ms')) &&
-      (typeof value === 'number' || typeof value === 'string')
+      typeof value === 'number' &&
+      Number.isFinite(value) &&
+      (SAFE_NUMBER_FIELDS.has(key) ||
+        key.endsWith('Count') ||
+        key.endsWith('Length') ||
+        key.endsWith('Ms'))
     ) {
       result[key] = value;
       continue;
@@ -64,12 +88,36 @@ function errorName(error: unknown): string {
   return error instanceof Error ? error.name : 'UnknownError';
 }
 
+function errorCode(error: unknown): string | number | undefined {
+  if (!error || typeof error !== 'object') {
+    return undefined;
+  }
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'number' && Number.isFinite(code)) {
+    return code;
+  }
+  if (typeof code === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(code)) {
+    return code;
+  }
+  return undefined;
+}
+
 export function errorMetadata(error: unknown): DiagnosticFields {
+  const code = errorCode(error);
+  const codeField = code === undefined ? {} : { errorCode: code };
   if (error instanceof Error) {
-    return { errorName: errorName(error), errorLength: error.message.length };
+    return {
+      errorName: errorName(error),
+      errorLength: error.message.length,
+      ...codeField,
+    };
   }
   const message = String(error);
-  return { errorName: errorName(error), errorLength: message.length };
+  return {
+    errorName: errorName(error),
+    errorLength: message.length,
+    ...codeField,
+  };
 }
 
 export class BridgeDiagnostics {

@@ -25,9 +25,21 @@ export interface QoderModelInformation
   readonly isUserSelectable: true;
 }
 
+export interface DescriptorToInformationOptions {
+  readonly maxTools?: number;
+}
+
 export function descriptorToInformation(
   descriptor: QoderModelDescriptor,
+  options: DescriptorToInformationOptions = {},
 ): QoderModelInformation {
+  const maxTools = options.maxTools;
+  const toolCalling =
+    descriptor.toolCalling === false
+      ? false
+      : maxTools !== undefined && Number.isFinite(maxTools) && maxTools > 0
+        ? Math.floor(maxTools)
+        : descriptor.toolCalling ?? true;
   return {
     id: descriptor.id,
     qoderId: descriptor.id,
@@ -43,7 +55,7 @@ export function descriptorToInformation(
       imageInput: descriptor.imageInput,
       // Native mode delegates host tools to VS Code. Requests without host
       // tools remain text-only.
-      toolCalling: true,
+      toolCalling,
     },
     detail: descriptor.detail,
     tooltip: descriptor.tooltip,
