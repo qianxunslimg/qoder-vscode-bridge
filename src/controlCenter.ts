@@ -13,6 +13,7 @@ import {
   formatBillingLabel,
   formatTokenCount,
   isModelFree,
+  maxReasoningEffort,
   type QoderModelDescriptor,
 } from './modelCatalog.js';
 import { TokenStore } from './tokenStore.js';
@@ -954,6 +955,7 @@ export class QoderControlCenter implements vscode.Disposable {
     });
     const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const formatTokenCount = (${formatTokenCount.toString()});
+    const maxReasoningEffort = (${maxReasoningEffort.toString()});
     const tokenLabel = (value) => {
       if (value === undefined || value === null) return '未提供';
       const numeric = Number(value);
@@ -990,12 +992,14 @@ export class QoderControlCenter implements vscode.Disposable {
         : maxContext;
       const selectedContext = model.override?.contextWindow ?? policyDefault;
       const contextControl = contextWindows.length
-        ? '<label class="model-control"><span>上下文窗口</span><select aria-label="上下文窗口" data-model-setting="contextWindow" data-model-id="' + escapeHtml(model.id) + '">' + contextWindows.map((value) => option(String(value), value === maxContext ? '最大 ' + tokenLabel(value) : tokenLabel(value), selectedContext === value)).join('') + '</select></label>'
+        ? '<label class="model-control"><span>上下文窗口</span><select aria-label="上下文窗口" data-model-setting="contextWindow" data-model-id="' + escapeHtml(model.id) + '">' + contextWindows.map((value) => option(String(value), value === maxContext ? '默认（最大） ' + tokenLabel(value) : tokenLabel(value), selectedContext === value)).join('') + '</select></label>'
         : '<label class="model-control"><span>上下文窗口</span><select aria-label="上下文窗口" disabled><option>模型默认</option></select></label>';
       const effortValues = modelEfforts(model);
       const showEffort = Boolean(model.isReasoning || efforts.length || model.supportsDisabled);
-      const selectedEffort = model.override?.reasoningEffort ?? 'auto';
-      const defaultEffortLabel = model.defaultEffort ? '模型默认 (' + model.defaultEffort + ')' : '模型默认';
+      const fallbackDefaultEffort = model.defaultEffort && model.defaultEffort !== 'auto' ? model.defaultEffort : undefined;
+      const defaultEffort = maxReasoningEffort(efforts) ?? fallbackDefaultEffort;
+      const selectedEffort = model.override?.reasoningEffort ?? defaultEffort ?? 'auto';
+      const defaultEffortLabel = defaultEffort ? '默认（最大）' : '模型默认';
       const effortControl = showEffort
         ? '<label class="model-control"><span>推理强度</span><select aria-label="推理强度" data-model-setting="reasoningEffort" data-model-id="' + escapeHtml(model.id) + '">' + option('auto', defaultEffortLabel, selectedEffort === 'auto') + effortValues.map((value) => option(value, value, selectedEffort === value)).join('') + '</select></label>'
         : '';
@@ -1005,7 +1009,7 @@ export class QoderControlCenter implements vscode.Disposable {
         model.isReasoning ? '<span>推理</span>' : '',
         model.imageInput ? '<span>视觉</span>' : '',
       ].filter(Boolean);
-      const overrideLabel = model.override ? '已自定义' : '使用模型默认';
+      const overrideLabel = model.override ? '已自定义' : '使用默认（最大）';
       const resetButton = '<button class="model-reset" data-action="resetModel" data-model-id="' + escapeHtml(model.id) + '"' + (model.override ? '' : ' disabled') + '>重置</button>';
       return '<article class="model">' +
         '<div class="model-title"><div class="model-heading"><div class="model-name">' + escapeHtml(model.name) + '</div><div class="model-id">' + escapeHtml(model.id) + '</div></div>' +

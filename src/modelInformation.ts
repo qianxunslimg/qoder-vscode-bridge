@@ -3,6 +3,7 @@ import {
   DEFAULT_OUTPUT_TOKENS,
   formatTokenCount,
   effectiveInputTokens,
+  maxReasoningEffort,
   resolveContextWindow,
   type ModelSelectionOptions,
   type QoderModelDescriptor,
@@ -54,7 +55,7 @@ export interface DescriptorToInformationOptions {
 }
 
 const EFFORT_LABELS: Record<string, string> = {
-  auto: '自动（模型默认）',
+  auto: '默认（最大）',
   off: '关闭',
   minimal: '最低',
   low: '低',
@@ -65,16 +66,28 @@ const EFFORT_LABELS: Record<string, string> = {
 };
 
 function effortLabel(effort: string, defaultEffort?: string): string {
-  if (effort === 'auto' && defaultEffort) return `自动（模型默认：${defaultEffort}）`;
+  if (effort === 'auto') {
+    return defaultEffort ? `默认（最大：${defaultEffort}）` : EFFORT_LABELS.auto;
+  }
   return EFFORT_LABELS[effort] ?? effort;
 }
 
 function effortDescription(effort: string, defaultEffort?: string): string {
   if (effort === 'auto') {
-    return defaultEffort ? `使用模型默认推理强度：${defaultEffort}` : '使用模型默认推理强度';
+    return defaultEffort
+      ? `使用默认推理强度（默认选择最高可用等级：${defaultEffort}）`
+      : '使用模型默认推理强度';
   }
   if (effort === 'off') return '关闭推理强度设置';
   return `推理强度设为 ${effort}`;
+}
+
+function descriptorDefaultEffort(descriptor: QoderModelDescriptor): string | undefined {
+  const highest = maxReasoningEffort(descriptor.efforts);
+  if (highest) return highest;
+  const fallback = descriptor.defaultEffort?.trim();
+  if (fallback && fallback !== 'auto') return fallback;
+  return undefined;
 }
 
 function configurationSchemaFor(
@@ -108,7 +121,7 @@ function configurationSchemaFor(
       }),
       default: effectiveContext && contextOptions.includes(effectiveContext)
         ? effectiveContext
-        : contextOptions[0],
+        : contextOptions[contextOptions.length - 1],
       group: 'tokens',
     };
   }
@@ -117,26 +130,34 @@ function configurationSchemaFor(
   for (const effort of descriptor.efforts ?? []) {
     if (effort && effort !== 'auto' && !effortCandidates.includes(effort)) effortCandidates.push(effort);
   }
+  if (descriptor.defaultEffort
+    && descriptor.defaultEffort !== 'auto'
+    && !effortCandidates.includes(descriptor.defaultEffort)) {
+    effortCandidates.push(descriptor.defaultEffort);
+  }
   if ((descriptor.supportsDisabled === true || descriptor.efforts?.includes('off') === true)
     && !effortCandidates.includes('off')) {
     effortCandidates.push('off');
   }
-  const overrideEffort = selection.reasoningEffort;
+  const overrideEffort = selection.reasoningEffort?.trim();
   if (overrideEffort && overrideEffort !== 'auto'
     && descriptor.efforts === undefined
     && !effortCandidates.includes(overrideEffort)) {
     effortCandidates.push(overrideEffort);
   }
   if (effortCandidates.length > 1) {
-    const effectiveEffort = overrideEffort && overrideEffort !== 'auto' && effortCandidates.includes(overrideEffort)
+    const defaultEffort = descriptorDefaultEffort(descriptor);
+    const explicitEffort = overrideEffort && overrideEffort !== 'auto' && effortCandidates.includes(overrideEffort)
       ? overrideEffort
-      : 'auto';
+      : undefined;
+    const effectiveEffort = explicitEffort
+      ?? (defaultEffort && effortCandidates.includes(defaultEffort) ? defaultEffort : 'auto');
     properties.reasoningEffort = {
       type: 'string',
       title: '推理强度',
       enum: effortCandidates,
-      enumItemLabels: effortCandidates.map((effort) => effortLabel(effort, descriptor.defaultEffort)),
-      enumDescriptions: effortCandidates.map((effort) => effortDescription(effort, descriptor.defaultEffort)),
+      enumItemLabels: effortCandidates.map((effort) => effortLabel(effort, defaultEffort)),
+      enumDescriptions: effortCandidates.map((effort) => effortDescription(effort, defaultEffort)),
       default: effectiveEffort,
       group: 'navigation',
     };

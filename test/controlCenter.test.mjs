@@ -284,6 +284,10 @@ test('renders the restored Webview with strict CSP, nonce scripts, and accessibl
       'aria-label="搜索模型名称或 ID"',
       '本地会话 credits',
       'result.total_credits',
+      '默认（最大）',
+      'const maxReasoningEffort =',
+      "const defaultEffort = maxReasoningEffort(efforts) ?? fallbackDefaultEffort;",
+      "const selectedEffort = model.override?.reasoningEffort ?? defaultEffort ?? 'auto';",
     ]) {
       assert.ok(html.includes(marker), `missing Webview marker: ${marker}`);
     }

@@ -670,6 +670,19 @@ test('loads real SDK metadata, applies modelOverrides live, and exposes picker s
       },
     }, () => provider.provideLanguageModelChatInformation({}, activeToken));
     assert.equal(info.length, 3);
+    const defaultsInfo = await withConfig({
+      maxNativeTools: 32,
+      modelOverrides: {},
+    }, () => provider.provideLanguageModelChatInformation({}, activeToken));
+    const defaultGmodelInfo = defaultsInfo.find((item) => item.id === 'gmodel');
+    assert.equal(defaultGmodelInfo.maxContextWindowTokens, 1_000_000);
+    assert.equal(defaultGmodelInfo.configurationSchema?.properties.contextWindow?.default, 1_000_000);
+    assert.equal(defaultGmodelInfo.configurationSchema?.properties.reasoningEffort?.default, 'max');
+    assert.equal(
+      defaultGmodelInfo.configurationSchema?.properties.reasoningEffort?.enumItemLabels?.[0],
+      '默认（最大：max）',
+    );
+
     const gmodelInfo = info.find((item) => item.id === 'gmodel');
     assert.equal(gmodelInfo.maxContextWindowTokens, 400_000);
     assert.equal(gmodelInfo.maxContextWindow, 400_000);
@@ -873,6 +886,55 @@ test('uses picker modelConfiguration for requests and otherwise honors overrides
           overrideRecord.args[overrideRecord.args.indexOf('--reasoning-effort') + 1],
           'low',
         );
+      });
+      provider.dispose();
+    });
+  } finally {
+    rmFake(fake);
+  }
+});
+
+test('defaults requests without overrides to maximum context and highest reasoning effort', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'default-max.jsonl');
+  try {
+    await withEnv({
+      FAKE_QODER_ARGS_FILE: recordFile,
+      FAKE_QODER_TEXT: 'default answer',
+    }, async () => {
+      const client = new QoderCliClient({
+        configuredPath: () => fake.cliPath,
+      });
+      const provider = new QoderModelProvider(
+        { async get() { return 'fixture-pat'; } },
+        () => {},
+        client,
+      );
+      await provider.refreshModels();
+      const selectedModel = {
+        id: 'gmodel',
+        name: 'GLM-5.3',
+        family: 'qoder',
+        version: 'gmodel',
+        maxInputTokens: 391_808,
+        maxOutputTokens: 8_192,
+        isBYOK: true,
+        isUserSelectable: true,
+        capabilities: { toolCalling: true, imageInput: true },
+      };
+
+      await withConfig({ modelOverrides: {} }, async () => {
+        const request = response(provider, userMessages('default config'), {
+          tools: [],
+        }, activeToken, selectedModel);
+        await request.promise;
+        const records = fake.readRecords(recordFile)
+          .filter((record) => record.args.includes('--context-window'));
+        const record = records.at(-1);
+        assert.ok(record);
+        assert.equal(record.args[record.args.indexOf('--context-window') + 1], '1000000');
+        assert.equal(record.args[record.args.indexOf('--reasoning-effort') + 1], 'max');
+        assert.equal(record.args[record.args.indexOf('--thinking') + 1], 'adaptive');
       });
       provider.dispose();
     });

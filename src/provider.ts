@@ -400,7 +400,9 @@ export class QoderModelProvider implements vscode.Disposable {
     const pickerConfig = readModelConfiguration(options);
     const modelSelection: ModelSelectionOptions = {
       contextWindow: pickerConfig.contextWindow ?? override.contextWindow,
-      contextWindowPolicy: pickerConfig.contextWindow !== undefined ? undefined : override.contextWindowPolicy,
+      contextWindowPolicy: pickerConfig.contextWindow !== undefined
+        ? undefined
+        : override.contextWindowPolicy ?? 'maximum',
       reasoningEffort: pickerConfig.reasoningEffort ?? override.reasoningEffort,
     };
     const query = buildModelQueryOptions(descriptor, modelSelection);

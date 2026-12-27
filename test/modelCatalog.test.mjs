@@ -15,9 +15,11 @@ import {
   formatBillingLabel,
   formatTokenCount,
   isModelFree,
+  maxReasoningEffort,
   modelDescriptorFromMetadata,
   modelDescriptorFromName,
   resolveContextWindow,
+  resolveReasoningEffort,
 } from '../out/modelCatalog.js';
 import { descriptorToInformation } from '../out/modelInformation.js';
 
@@ -181,6 +183,38 @@ test('formats token counts and credit billing labels', () => {
   assert.equal(formatBillingLabel({}), '计费未提供');
 });
 
+test('resolves the highest supported reasoning effort without picking auto or disabled modes', () => {
+  assert.equal(maxReasoningEffort(['low', 'high', 'max']), 'max');
+  assert.equal(maxReasoningEffort(['low', 'xhigh', 'high']), 'xhigh');
+  assert.equal(maxReasoningEffort(['off', 'auto', 'medium', 'low']), 'medium');
+  assert.equal(maxReasoningEffort(['disabled', 'none', 'high']), 'high');
+  assert.equal(maxReasoningEffort(['auto', 'custom']), 'custom');
+  assert.equal(maxReasoningEffort(['auto', 'off']), undefined);
+  assert.equal(maxReasoningEffort([]), undefined);
+  assert.equal(maxReasoningEffort(undefined), undefined);
+
+  const descriptor = modelDescriptorFromMetadata(rawModel);
+  assert.ok(descriptor);
+  assert.equal(resolveReasoningEffort(descriptor), 'max');
+  assert.equal(resolveReasoningEffort(descriptor, { reasoningEffort: 'auto' }), 'max');
+  assert.equal(resolveReasoningEffort(descriptor, { reasoningEffort: 'low' }), 'low');
+  assert.equal(resolveReasoningEffort({
+    id: 'defaulted',
+    name: 'Defaulted',
+    maxInputTokens: 1_000,
+    maxOutputTokens: 100,
+    imageInput: false,
+    defaultEffort: 'high',
+  }), 'high');
+  assert.equal(resolveReasoningEffort({
+    id: 'plain',
+    name: 'Plain',
+    maxInputTokens: 1_000,
+    maxOutputTokens: 100,
+    imageInput: false,
+  }), undefined);
+});
+
 test('resolves effective context windows from metadata, overrides, and policies', () => {
   const descriptor = modelDescriptorFromMetadata(rawModel);
   assert.ok(descriptor);
@@ -211,11 +245,11 @@ test('builds query options with explicit context overrides and supported efforts
   assert.ok(descriptor);
   assert.deepEqual(buildModelQueryOptions(descriptor), {
     model: 'gmodel',
-    extraArgs: { 'context-window': '1000000' },
+    extraArgs: { 'context-window': '1000000', 'reasoning-effort': 'max' },
   });
   assert.deepEqual(buildModelQueryOptions(descriptor, { reasoningEffort: 'auto' }), {
     model: 'gmodel',
-    extraArgs: { 'context-window': '1000000' },
+    extraArgs: { 'context-window': '1000000', 'reasoning-effort': 'max' },
   });
   assert.deepEqual(buildModelQueryOptions(descriptor, {
     contextWindow: 300_000,
@@ -256,11 +290,26 @@ test('builds query options with explicit context overrides and supported efforts
     'context-window': '256000',
     'reasoning-effort': 'low',
   });
+  assert.deepEqual(buildModelQueryOptions(restricted).extraArgs, {
+    'context-window': '256000',
+    'reasoning-effort': 'low',
+  });
 
   const named = modelDescriptorFromName('Auto');
   assert.deepEqual(buildModelQueryOptions(named), {
     model: 'Auto',
     extraArgs: { 'context-window': '200000' },
+  });
+  assert.deepEqual(buildModelQueryOptions({
+    id: 'defaulted',
+    name: 'Defaulted',
+    maxInputTokens: 1_000,
+    maxOutputTokens: 100,
+    imageInput: false,
+    defaultEffort: 'high',
+  }, { reasoningEffort: 'auto' }).extraArgs, {
+    'context-window': '1100',
+    'reasoning-effort': 'high',
   });
 });
 
@@ -311,7 +360,25 @@ test('maps descriptors into VS Code model information with effective context and
   assert.equal(defaultInfo.maxContextWindowTokens, 1_000_000);
   assert.equal(defaultInfo.maxInputTokens, 991_808);
   assert.equal(defaultInfo.configurationSchema?.properties.contextWindow?.default, 1_000_000);
-  assert.equal(defaultInfo.configurationSchema?.properties.reasoningEffort?.default, 'auto');
+  assert.equal(defaultInfo.configurationSchema?.properties.reasoningEffort?.default, 'max');
+  assert.equal(
+    defaultInfo.configurationSchema?.properties.reasoningEffort?.enumItemLabels?.[0],
+    '默认（最大：max）',
+  );
+
+  const lowerEffortInfo = descriptorToInformation({
+    ...descriptor,
+    efforts: ['high', 'low'],
+    defaultEffort: 'low',
+  });
+  assert.equal(lowerEffortInfo.configurationSchema?.properties.reasoningEffort?.default, 'high');
+
+  const defaultedInfo = descriptorToInformation({
+    ...descriptor,
+    efforts: [],
+    defaultEffort: 'high',
+  });
+  assert.equal(defaultedInfo.configurationSchema?.properties.reasoningEffort?.default, 'high');
 
   const policyInfo = descriptorToInformation(descriptor, {
     selection: { contextWindowPolicy: 'default' },
@@ -319,6 +386,7 @@ test('maps descriptors into VS Code model information with effective context and
   assert.equal(policyInfo.maxContextWindowTokens, 200_000);
   assert.equal(policyInfo.maxInputTokens, 191_808);
   assert.equal(policyInfo.configurationSchema?.properties.contextWindow?.default, 200_000);
+  assert.equal(policyInfo.configurationSchema?.properties.reasoningEffort?.default, 'max');
 
   const explicitInfo = descriptorToInformation(descriptor, {
     selection: { contextWindow: 300_000 },

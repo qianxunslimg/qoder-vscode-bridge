@@ -261,6 +261,56 @@ function requestedContextWindow(value: unknown): number | undefined {
     : undefined;
 }
 
+export function maxReasoningEffort(efforts: readonly string[] | undefined): string | undefined {
+  if (!Array.isArray(efforts) || efforts.length === 0) return undefined;
+  const order = ['max', 'xhigh', 'high', 'medium', 'low'];
+  let best: string | undefined;
+  let bestRank = Number.POSITIVE_INFINITY;
+  for (const raw of efforts) {
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim();
+    if (!value) continue;
+    const lower = value.toLowerCase();
+    if (lower === 'auto' || lower === 'off' || lower === 'disabled' || lower === 'none') continue;
+    const known = order.indexOf(lower);
+    const rank = known >= 0 ? known : order.length;
+    if (rank < bestRank) {
+      bestRank = rank;
+      best = value;
+    }
+  }
+  return best;
+}
+
+export function resolveReasoningEffort(
+  descriptor: QoderModelDescriptor,
+  options: ModelSelectionOptions = {},
+): string | undefined {
+  const requested = typeof options.reasoningEffort === 'string'
+    ? options.reasoningEffort.trim()
+    : '';
+  if (requested && requested !== 'auto') {
+    return requested;
+  }
+  const highest = maxReasoningEffort(descriptor.efforts);
+  if (highest) return highest;
+  const fallback = typeof descriptor.defaultEffort === 'string'
+    ? descriptor.defaultEffort.trim()
+    : '';
+  if (fallback && !['auto', 'none', 'disabled'].includes(fallback.toLowerCase())) return fallback;
+  return undefined;
+}
+
+function supportsReasoningEffort(descriptor: QoderModelDescriptor, effort: string): boolean {
+  const lower = effort.toLowerCase();
+  if (lower === 'off') {
+    return descriptor.supportsDisabled === true
+      || descriptor.efforts?.some((value) => value.trim().toLowerCase() === 'off') === true;
+  }
+  if (descriptor.efforts === undefined) return true;
+  return descriptor.efforts.some((value) => value.trim().toLowerCase() === lower);
+}
+
 export function resolveContextWindow(
   descriptor: QoderModelDescriptor,
   options: ModelSelectionOptions = {},
@@ -305,16 +355,18 @@ export function buildModelQueryOptions(
     extraArgs['context-window'] = String(Math.floor(contextWindow));
   }
 
-  const effort = typeof options.reasoningEffort === 'string'
+  const requestedEffort = typeof options.reasoningEffort === 'string'
     ? options.reasoningEffort.trim()
     : '';
-  if (effort && effort !== 'auto') {
-    const supported = effort === 'off'
-      ? descriptor.supportsDisabled === true || descriptor.efforts?.includes('off') === true
-      : descriptor.efforts === undefined || descriptor.efforts.includes(effort);
-    if (supported) {
-      extraArgs['reasoning-effort'] = effort;
-    }
+  let effort: string | undefined;
+  if (requestedEffort && requestedEffort !== 'auto') {
+    effort = supportsReasoningEffort(descriptor, requestedEffort) ? requestedEffort : undefined;
+  } else {
+    const resolved = resolveReasoningEffort(descriptor);
+    effort = resolved && supportsReasoningEffort(descriptor, resolved) ? resolved : undefined;
+  }
+  if (effort) {
+    extraArgs['reasoning-effort'] = effort;
   }
 
   return { model: descriptor.id, extraArgs };
