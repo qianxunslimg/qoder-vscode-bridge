@@ -82,7 +82,7 @@ export interface CliResultTelemetry {
 
 export interface CliStreamSink {
   onTextDelta(text: string): void;
-  onThinkingDelta?(text: string): void;
+  onThinkingDelta?(text: string, id?: string): void;
 }
 
 export interface CliModelOptions {
@@ -260,6 +260,11 @@ export class CliSession {
   private boundaryWaiter?: BoundaryWaiter;
   private pendingCalls = new Map<string, PendingSessionCall>();
   private currentSink?: CliStreamSink;
+  private readonly thinkingIds = new Map<number, string>();
+  private readonly streamedThinking = new Set<number>();
+  private thinkingSequence = 0;
+  private thinkingDeltaCount = 0;
+  private thinkingDeltaLength = 0;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private killTimer?: ReturnType<typeof setTimeout>;
   private awaitingHostTool = false;
@@ -290,6 +295,10 @@ export class CliSession {
 
   public get pid(): number | undefined {
     return this.childPid;
+  }
+
+  public get thinkingStats(): { deltaCount: number; deltaLength: number } {
+    return { deltaCount: this.thinkingDeltaCount, deltaLength: this.thinkingDeltaLength };
   }
 
   public get lastResult(): CliResultTelemetry | undefined {
@@ -374,6 +383,10 @@ export class CliSession {
       throw new Error(`No pending Qoder CLI tool call for ${result.callId}.`);
     }
     this.currentSink = sink;
+    this.thinkingIds.clear();
+    this.streamedThinking.clear();
+    this.thinkingDeltaCount = 0;
+    this.thinkingDeltaLength = 0;
     this.awaitingHostTool = false;
     pending.settle({
       content: nativeResultToMcpContent(result),
@@ -798,6 +811,19 @@ export class CliSession {
     }
   }
 
+  private thinkingId(index: number): string {
+    return `${this.sessionId}-thinking-${index}-${this.thinkingSequence++}`;
+  }
+
+  private streamThinking(index: number, text: string): void {
+    if (!text) return;
+    this.touchProgress();
+    const id = this.thinkingIds.get(index) ?? this.thinkingId(index);
+    this.thinkingIds.set(index, id);
+    this.streamedThinking.add(index);
+    this.currentSink?.onThinkingDelta?.(text, id);
+  }
+
   private handleEvent(event: Record<string, unknown>): void {
     const type = typeof event.type === 'string' ? event.type : '';
     if (type === 'system') {
@@ -833,6 +859,27 @@ export class CliSession {
       const inner = event.event;
       if (!inner || typeof inner !== 'object') return;
       const innerRecord = inner as Record<string, unknown>;
+      const index = typeof innerRecord.index === 'number' && Number.isSafeInteger(innerRecord.index)
+        ? innerRecord.index : 0;
+      if (innerRecord.type === 'message_start') {
+        this.thinkingIds.clear();
+        this.streamedThinking.clear();
+        return;
+      }
+      if (innerRecord.type === 'content_block_start') {
+        const block = innerRecord.content_block as Record<string, unknown> | undefined;
+        if (block?.type === 'thinking') {
+          this.streamedThinking.delete(index);
+          this.thinkingIds.set(index, this.thinkingId(index));
+          if (typeof block.thinking === 'string') this.streamThinking(index, block.thinking);
+        }
+        return;
+      }
+      if (innerRecord.type === 'content_block_stop') {
+        // Keep the streamed indices until the assistant snapshot has been deduplicated.
+        this.thinkingIds.delete(index);
+        return;
+      }
       const delta = innerRecord.delta;
       if (!delta || typeof delta !== 'object') return;
       const deltaRecord = delta as Record<string, unknown>;
@@ -844,10 +891,9 @@ export class CliSession {
         const thinking = typeof deltaRecord.thinking === 'string'
           ? deltaRecord.thinking
           : (typeof deltaRecord.text === 'string' ? deltaRecord.text : '');
-        if (thinking.length > 0) {
-          this.touchProgress();
-          this.currentSink?.onThinkingDelta?.(thinking);
-        }
+        this.thinkingDeltaCount++;
+        this.thinkingDeltaLength += thinking.length;
+        this.streamThinking(index, thinking);
       } else if (deltaType === 'input_json_delta') {
         const partial = typeof deltaRecord.partial_json === 'string' ? deltaRecord.partial_json : '';
         if (partial.length > 0) this.touchProgress();
@@ -864,15 +910,16 @@ export class CliSession {
         : undefined;
       const content = Array.isArray(message?.content) ? message.content : [];
       if (content.length > 0) this.touchProgress();
-      if (!usePartialMessages(this.options.includePartialMessages, this.capabilities)) {
-        for (const rawBlock of content) {
-          if (!rawBlock || typeof rawBlock !== 'object') continue;
-          const block = rawBlock as Record<string, unknown>;
-          if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.length > 0) {
-            this.currentSink?.onThinkingDelta?.(block.thinking);
-          } else if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
-            this.currentSink?.onTextDelta(block.text);
+      const partials = usePartialMessages(this.options.includePartialMessages, this.capabilities);
+      for (const [index, rawBlock] of content.entries()) {
+        if (!rawBlock || typeof rawBlock !== 'object') continue;
+        const block = rawBlock as Record<string, unknown>;
+        if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
+          if (!this.streamedThinking.has(index)) {
+            this.currentSink?.onThinkingDelta?.(block.thinking, this.thinkingId(index));
           }
+        } else if (!partials && block.type === 'text' && typeof block.text === 'string' && block.text) {
+          this.currentSink?.onTextDelta(block.text);
         }
       }
       return;

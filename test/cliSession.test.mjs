@@ -204,6 +204,46 @@ function rmFake(fake) {
   rmSync(fake.dir, { recursive: true, force: true });
 }
 
+test('groups thinking by block, ignores signatures and redactions, and only fills missing snapshots', () => {
+  const session = new CliSession({ cliPath: 'unused', model: 'smodel', prompt: 'test' });
+  const parts = [];
+  session.currentSink = {
+    onTextDelta() { assert.fail('thinking must not become answer text'); },
+    onThinkingDelta(text, id) { parts.push({ text, id }); },
+  };
+  const stream = (event) => session.handleEvent({ type: 'stream_event', event });
+  const delta = (index, thinking) => stream({
+    type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking },
+  });
+  stream({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } });
+  delta(0, 'one');
+  stream({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'private' } });
+  delta(0, 'two');
+  stream({ type: 'content_block_stop', index: 0 });
+  stream({ type: 'content_block_start', index: 1, content_block: { type: 'redacted_thinking', data: 'private' } });
+  stream({ type: 'content_block_stop', index: 1 });
+  delta(2, 'three');
+  stream({ type: 'content_block_stop', index: 2 });
+  session.handleEvent({ type: 'assistant', message: { content: [
+    { type: 'thinking', thinking: 'onetwo' },
+    { type: 'redacted_thinking', data: 'private' },
+    { type: 'thinking', thinking: 'three' },
+    { type: 'thinking', thinking: 'four' },
+  ] } });
+  assert.deepEqual(parts.map((p) => p.text), ['one', 'two', 'three', 'four']);
+  assert.equal(parts[0].id, parts[1].id);
+  for (const [part, index] of [[0, 0], [2, 2], [3, 3]]) {
+    assert.ok(parts[part].id.startsWith(`${session.sessionId}-thinking-${index}-`));
+  }
+  assert.deepEqual(session.thinkingStats, { deltaCount: 3, deltaLength: 11 });
+  delta(2, 'new block');
+  assert.notEqual(parts[4].id, parts[2].id);
+  stream({ type: 'message_start' });
+  session.handleEvent({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'next' }] } });
+  assert.equal(parts[5].text, 'next');
+  assert.notEqual(parts[5].id, parts[0].id);
+});
+
 test('uses assistant blocks when partial messages are disabled', async () => {
   const fake = createFakeQoderCli();
   const recordFile = join(fake.dir, 'args.jsonl');
