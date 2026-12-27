@@ -1,123 +1,167 @@
-# Qoder VS Code Bridge
+<div align="center">
 
-把 Qoder Team / 企业（business）账号接入 VS Code 原生 Chat 的非官方伴侣扩展。它通过本机 `qodercli`（`-p --input-format stream-json --output-format stream-json`）和一个零依赖回环 HTTP MCP 服务器，把 Qoder 模型与原生工具循环提供给 `LanguageModelChatProvider`，无需打包 Agent SDK 或 `node_modules`。
+<img src="media/icon.png" width="88" height="88" alt="Qoder Team Bridge" />
 
-[English](README.en.md) · [Releases](https://github.com/qianxunslimg/qoder-vscode-bridge/releases)
+# Qoder Team Bridge for VS Code Chat
 
-> 本项目是社区维护的独立扩展，不是 Qoder 官方产品，也不代表 Qoder 团队。国际版 Qoder Team 目前没有官方 VS Code 原生 Chat 插件，本扩展用于填补这一空缺。
+**把 Qoder Team / 企业账号搬进 VS Code 原生 Copilot Chat。** 复用本机 `qodercli`，零运行时 npm 依赖，通用包仅 **61.8 KB**。
 
-## 架构与定位
+[简体中文](https://github.com/qianxunslimg/qoder-vscode-bridge/blob/main/README.md) | [English](https://github.com/qianxunslimg/qoder-vscode-bridge/blob/main/README.en.md)
 
-- **原生 VS Code Chat**：注册 `vendor: qoder` 的 `LanguageModelChatProvider`，保留模型选择器、原生工具审批、图片粘贴、checkpoints 与 inline edit。
-- **本机 `qodercli`**：扩展直接启动 `qodercli` 子进程，每次会话使用隔离的临时工作目录，真实工作区路径作为 prompt 上下文传入。模型目录来自 `qodercli --list-models`，登录状态来自 `qodercli status -o json`。
-- **回环 HTTP MCP 服务器**：仅在 `127.0.0.1` 随机端口监听，使用随机 Bearer Token（常量时间比较）鉴权；VS Code 宿主工具通过 `tools/call` 挂起等待宿主结果，再回传给同一个 CLI 会话。
-- **零内置工具泄漏**：所有请求都带 `--tools "" --strict-mcp-config`；只有宿主提供的工具才通过 MCP 暴露，且受 `qoderBridge.maxNativeTools` 限制。没有宿主工具时不会暴露任何 MCP 服务器，也不会有内置工具可用。
-- **通用轻量 VSIX**：esbuild 打包为单个 CJS `out/extension.js`，无运行时 npm 依赖、无 `node_modules`、无平台锁定，适用于 Linux / macOS / Windows 与各架构。
+[![Release v2.0.0](https://img.shields.io/github/v/release/qianxunslimg/qoder-vscode-bridge?color=2563eb)](https://github.com/qianxunslimg/qoder-vscode-bridge/releases)
+[![VSIX 61.8 KB](https://img.shields.io/badge/VSIX-61.8_KB-0d9488)](https://github.com/qianxunslimg/qoder-vscode-bridge/releases/tag/v2.0.0)
+![Zero Runtime Deps](https://img.shields.io/badge/Zero-Runtime_Deps-0d9488)
+![VS Code >= 1.106.0](https://img.shields.io/badge/VS_Code-%3E%3D_1.106.0-007acc)
+[![CI](https://github.com/qianxunslimg/qoder-vscode-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/qianxunslimg/qoder-vscode-bridge/actions/workflows/ci.yml)
+[![MIT](https://img.shields.io/badge/License-MIT-10b981)](https://github.com/qianxunslimg/qoder-vscode-bridge/blob/main/LICENSE)
 
-### 相关方案
+[三步上手](#quickstart) • [看效果](#features) • [架构](#architecture) • [怎么选](#compare) • [设置与排障](#reference)
 
-- **ACP Client**：如果更偏好接近原生 Qoder CLI Agent 循环，可尝试 [formulahendry/vscode-acp](https://github.com/formulahendry/vscode-acp) / [solutionsunity/acp-patchbay](https://github.com/solutionsunity/acp-patchbay)。ACP 客户端需要额外扩展与配置，且仍在演进；本扩展直接接入 VS Code 原生 Chat Provider。
-- **节省主模型额度**：作者另维护了 [ligong-qoder-mcp](https://github.com/qianxunslimg/ligong-qoder-mcp)，通过 Architect 编排并行本地 `qodercli`（以及可插拔的 `codex`）worker。
+</div>
 
-<table>
-  <tr>
-    <th width="39%">VS Code Chat</th>
-    <th width="61%">插件配置</th>
-  </tr>
-  <tr>
-    <td valign="top"><img src="docs/images/qoder-team-chat.png" alt="在 VS Code Chat 中使用 Qoder Team 模型" width="100%"></td>
-    <td valign="top"><img src="docs/images/model-catalog.png" alt="Qoder 控制中心：插件配置与模型设置" width="100%"></td>
-  </tr>
-</table>
+---
 
-## 安装
+**已经在终端登过 Qoder，为什么还要为它换个聊天窗口？**
 
-要求：
+它直接复用你本机官方 `qodercli` 负责对话，再通过一个零依赖的回环 HTTP MCP 服务器把工具调用交还给 VS Code——**整个扩展包只有 61.8 KB**，零运行时 npm 依赖、`npm audit` 0 漏洞，Linux / macOS / Windows 通用，模型更新直接跟着你的 `qodercli` 走，聊天体验 **100% 原生**。
 
-- VS Code `1.106.0` 或更高版本。
-- 本机可执行的 `qodercli`，版本 `1.1.109` 或更高。扩展会探测 `--version` / `--help`，按实际支持的参数裁剪启动参数。
-- `qodercli` 已完成登录（`qodercli login`），或提供可选的 Personal Access Token。扩展不会下载或安装 `qodercli`。
+<a id="quickstart"></a>
+## 三步上手
 
-安装步骤：
+**需要 VS Code `>= 1.106.0`，能打开 Copilot Chat。**
 
-1. 安装并登录 `qodercli`：`qodercli login`，或准备 `QODER_PERSONAL_ACCESS_TOKEN`。
-2. 从 [Releases](https://github.com/qianxunslimg/qoder-vscode-bridge/releases) 下载 `.vsix`，执行 `Extensions: Install from VSIX...`。
-3. 执行 `Developer: Reload Window`。
-4. 打开 Chat，在模型选择器中选择 `Qoder` 下的模型（例如 `Fast`）。
+1. **登录。** 在运行扩展的机器上安装官方 `qodercli`（建议 `1.1.109` 或更高），执行 `qodercli login`。已经登录？跳过这步。
+2. **装扩展。** 从 [GitHub Releases · 最新版 v2.0.0](https://github.com/qianxunslimg/qoder-vscode-bridge/releases/tag/v2.0.0) 下载 `.vsix`，在命令面板执行 `Extensions: Install from VSIX...`。也可查看 [Marketplace](https://marketplace.visualstudio.com/items?itemName=qianxunslimg.qoder-vscode-bridge) 上架版本。
+3. **换模型，不换窗口。** 打开 Chat，在模型选择器的 **Qoder** 分组下选一个模型。选中一段代码，试试问：「哪个分支还没测到？帮我补个最小用例。」
 
-`qodercli` 不在默认 `PATH` 时，可设置 `qoderBridge.cliPath` 或 `QODER_CLI_PATH`。扩展支持 `~` 展开。
+> **SSH / WSL / Dev Container**：扩展运行在工作区端（`extensionKind: ["workspace"]`）。`qodercli` 也得装在远端。没法在远端登录？用 `Qoder: Set Personal Access Token` 配置 PAT，替代登录，不替代 CLI。
 
-### 远程开发（WSL / SSH / Dev Container）
+<p align="center">
+  <img src="https://raw.githubusercontent.com/qianxunslimg/qoder-vscode-bridge/main/docs/images/qoder-team-chat.png" width="450" alt="VS Code 原生 Chat 模型选择器里的 Qoder 分组与 1M 上下文选项" />
+  <br /><sub>就在原来的模型菜单里。可选模型和上下文窗口以你的账号为准。</sub>
+</p>
 
-扩展运行在远程扩展宿主（`extensionKind: workspace`）。`qodercli` 必须安装在**远程主机 / WSL 环境**中并可在该环境的 `PATH` 找到，登录状态也属于远程主机；本机 Windows/macOS 的 `qodercli` 不会被远程扩展宿主调用。可把 `qoderBridge.cliPath` 配置为远程环境中的绝对路径。
+<a id="features"></a>
+## 用起来，顺手在哪？
 
-## 认证
+- **改坏了？回到检查点。** 粘贴截图、看行内 diff、从同一栏开关工具，审批和检查点都留在 Copilot Chat。
+- **不用等整段吐完。** 文本边生成边显示，宿主支持时还能看思考增量。即使 `--help` 没列出 `--include-partial-messages`，扩展也会用哨兵参数 `--bridge-probe-end` 探测解析器，确认支持才启用。
+- **「刚才那张图呢？」** 视觉模型能看到本轮图片，还会带上紧邻上一轮用户消息里的图片（历史图片最多 **2 张，合计 4 MiB**）。更早的图片不再重发。
+- **长对话给足空间。** 按模型输入容量给提示词分配 **48K–750K 字符**。工具会话失效时，恢复用的工具上下文最多 **16K 字符**，不会重放已经执行的操作。
 
-- **本机登录（推荐）**：直接复用 `qodercli login` 的登录状态。每次请求前扩展会调用 `qodercli status -o json` 检查 `logged_in`。
-- **可选 Personal Access Token**：执行 `Qoder: Set Personal Access Token` 保存到 VS Code SecretStorage，或设置 `QODER_PERSONAL_ACCESS_TOKEN` 环境变量。若存在 PAT，扩展会注入 `QODER_PERSONAL_ACCESS_TOKEN` 给子进程，并跳过本机登录预检；无需 PAT 也能正常工作。
-- PAT 与随机 MCP Token 不会写入日志、错误消息或模型 prompt。清除令牌执行 `Qoder: Clear Personal Access Token`。
+### 点一下状态栏，看看用的是谁的额度
 
-## 控制中心与设置
+**`Qoder 已用 X / Y`** 显示实际用量与总额。正常每 **5 分钟**刷新，失败后自动退避。点击即可打开控制中心 Webview：先显示缓存，再后台探测，单项探测 **15 秒**超时。
 
-执行 `Qoder: Open Control Center` 打开 QuickPick 菜单，可进行：查看登录/CLI 状态、刷新模型目录、设置/清除 PAT、配置按模型的推理强度与上下文窗口、打开设置、查看日志。
+| 看哪里 | 能做什么 |
+| :--- | :--- |
+| 两行认证 | **本地 qodercli** 默认生效，**PAT 令牌** 可选覆盖。本地状态检查会排除 PAT，两个身份不会混在一起。 |
+| 模型卡片 | 看账号实时返回的上下文（如 **1M tokens**）、推理和视觉能力。窗口和推理强度默认选最高可用档，可逐个调低或重置。 |
+| 企业配额条 | 看组织资源包或个人配额。暂时取不到明细时，单独显示本地会话 credits，不拿它冒充企业用量。 |
+| 高级设置 | 默认折叠。需要改超时、工具上限或日志时再展开。 |
 
-模型覆盖项保存在用户设置的 `qoderBridge.modelOverrides` 中，按模型 ID 保存 `reasoningEffort` 与 `contextWindow`（`1024`–`10000000`）。宿主工具的审批仍由 VS Code Chat 控制，扩展不提供第二套权限体系。状态栏显示扩展本地累计的 credits，点击可打开控制中心。
+<a id="architecture"></a>
+## 一次对话，三条路径
 
-| 配置项 | 默认值 | 作用 |
-| --- | --- | --- |
-| `qoderBridge.cliPath` | `""` | `qodercli` 可执行文件路径；留空时使用 `QODER_CLI_PATH` 或搜索 `PATH`。 |
-| `qoderBridge.modelOverrides` | `{}` | 按模型保存 `reasoningEffort` / `contextWindow`。 |
-| `qoderBridge.includePartialMessages` | `true` | 流式转发文本与思考增量（宿主支持时显示思考）。 |
-| `qoderBridge.nativeToolLoop` | `true` | 通过回环 MCP 暴露宿主工具并继续同一 CLI 会话；关闭后请求仅文本、不暴露宿主工具。 |
-| `qoderBridge.nativeToolResultTimeoutMs` | `300000` | 等待宿主工具结果的最长时间（毫秒），范围 `5000`-`1800000`；超时取消本次请求并提示。 |
-| `qoderBridge.sdkIdleTimeoutMs` | `300000` | `qodercli` 无有效进展的超时（毫秒），范围 `30000`-`1800000`；等待宿主工具期间暂停计时。 |
-| `qoderBridge.debugLogging` | `true` | 向“输出 → Qoder Bridge”写入元数据日志；不记录 prompt、文件内容、路径、令牌或 MCP Token。 |
-| `qoderBridge.maxNativeTools` | `128` | 单次请求暴露的宿主工具上限，范围 `8`-`128`；优先保留终端与核心工具，超限时按上限仅警告一次。 |
-| `qoderBridge.maxInlineReferenceChars` | `24000` | 将选区/粘贴文本直接放入 prompt 的字符上限，范围 `0`-`100000`。 |
+```mermaid
+flowchart LR
+    Chat["VS Code Copilot Chat"] <--> Bridge["qoder-vscode-bridge (61.8 KB)"]
+    Bridge <-->|"stream-json"| CLI["官方本机 qodercli"]
+    Bridge <--> MCP["回环 HTTP MCP (127.0.0.1:0, Bearer)"] <--> CLI
+    Bridge -.-> Meta["--sdk · 模型与配额 · 零 credits"] -.-> CLI
+    CLI <--> Cloud["Qoder Cloud"]
+```
 
-### 文件、图片与工具
+- **对话**：每个新用户回合启动独立的 `qodercli -p --input-format stream-json --output-format stream-json` 进程。
+- **工具**：只有 VS Code 提供工具时才启动 MCP。`tools/call` 等待宿主审批和执行，结果回到**同一个 CLI 进程**，不用为每次读文件重启。
+- **查询**：`qodercli --sdk` 通过 `daemon.get_models` 和 `daemon.get_usage_info` 取目录与配额，不发聊天请求，不消耗模型额度。这里的 `--sdk` 是 CLI 参数，不是内置 SDK。
 
-- 选区和粘贴文本作为有界上下文传入；完整文件依赖宿主工具按需读取，另保留只读工作区 `qoder_read_file` 回退工具。
-- 图片以 base64 content block 传给 `qodercli`（`-m Fast` 等支持视觉的模型可用）；旧版 CLI 的 `ImageUnderstand` 工具被 `--disallowed-tools` 禁用。
-- 宿主工具来自 VS Code LM API；扩展通过 MCP 的 `alwaysAllow` / `toolOverrides` 暴露工具，等待宿主原生工具循环返回结果后继续同一会话。若会话已过期，会回退为重建的文本转录，不重放有副作用的工具调用。
-- 取消请求时先发送 SIGTERM（CLI 会收到 MCP `notifications/cancelled`），宽限期后 SIGKILL 整个进程组，并关闭回环服务器与临时工作目录。
+### 安全与隐私
 
-### 用量说明
+- **只听回环地址。** `127.0.0.1:0` 由系统分配端口，每次生成随机 Bearer 令牌，使用 `crypto.timingSafeEqual` 做常量时间比较。
+- **空目录启动，不等于离线。** CLI 的 `cwd` 是空临时目录；工作区路径会进入提示词，对话和所附内容仍会发往 Qoder Cloud。取消先发 `SIGTERM`，必要时再发 `SIGKILL`。
+- **工具由 VS Code 把关。** CLI 支持时传入 `--tools "" --strict-mcp-config` 和 `--disallowed-tools ImageUnderstand`，图片直接作为消息内容发送。
+- **密钥不进日志。** 通过命令保存的 PAT 放在 VS Code SecretStorage，控制中心遮盖邮箱。桥接诊断只记元数据和长度，不记密钥、提示词正文、文件内容或路径。
 
-状态栏与控制中心显示的 credits 来自每次 `qodercli` `result` 事件中的 `result.total_credits`，是**本地会话遥测累计值**，不是组织级配额/账单总览。组织完整配额需要 Qoder 服务端配额接口；本扩展不抓取或伪造该接口。可在控制中心重置本地累计值。
+<a id="compare"></a>
+## 该选哪个？
 
-## 常见问题
+| 你想要的是… | 选它 |
+| :--- | :--- |
+| 继续用原生 Copilot Chat，只把模型换成 Qoder | **[qoder-vscode-bridge](https://github.com/qianxunslimg/qoder-vscode-bridge)** |
+| 独立的 ACP 面板，或更看重持久会话 | 对比 [formulahendry/vscode-acp](https://github.com/formulahendry/vscode-acp) 和 [solutionsunity/acp-patchbay](https://github.com/solutionsunity/acp-patchbay) 的会话支持 |
+| 让 Antigravity / Claude / Codex 当主脑，把重活交给 `qodercli`，省下主脑额度 | 姊妹项目 **[ligong-qoder-mcp](https://github.com/qianxunslimg/ligong-qoder-mcp)**：隔离 Git worktree 写代码，只读沙箱做重审查 |
 
-- **找不到或版本过旧 `qodercli`**：安装 `1.1.109+` 并确认在 `PATH`，或设置 `qoderBridge.cliPath` / `QODER_CLI_PATH`；执行 `qodercli --version` 与 `qodercli status` 检查。
-- **未登录**：在运行扩展的同一环境执行 `qodercli login`，或设置 PAT。日志会提示预检失败原因但不会包含令牌。
-- **模型目录为空/离线**：扩展会回退到内置的 `Auto` / `Ultimate` / `Fast` / `Efficient` 列表；执行 `Qoder: Refresh Model Catalog` 重新探测（目录按 CLI 路径、版本与认证身份缓存）。
-- **工具被裁剪或超时**：宿主工具超过 `qoderBridge.maxNativeTools` 会截断并警告一次；慢工具可提高 `qoderBridge.nativeToolResultTimeoutMs`，长时间无输出可调整 `qoderBridge.sdkIdleTimeoutMs`。重试前先确认运行中的工具状态。
-- **WSL/SSH 中不可用**：确认 `qodercli` 安装在远程主机并已登录，而不是只装在本地客户端。
-- **打包 VSIX**：`npm run package` 生成通用 VSIX（不再允许 `--target` / `VSIX_TARGET`）；脚本会拒绝 `node_modules`、`.playwright-mcp`、`docs`、`README.en.md`、source map 等条目，并强制校验大小与必需文件（`extension/out/extension.js`、`extension/readme.md`、`extension/media/**`）。
+**选原生 Chat 的代价：** 新用户回合要冷启动 CLI（约 **2.5 秒**，视机器而定）。常驻进程是后续方向，v2.0.0 还没有。原生工具循环逐个接回 HTTP MCP 调用结果，串行跑一长串工具时，等待时间会叠加。
 
-## 开发与验证
+> 看到 **128 tools**？这是 VS Code 对工具总数的提示。桥接只注册 **1 个**工具：只读工作区文本文件的 `qoder_read_file`。扩展另有单次请求裁剪提示，两者怎么区分见下方 FAQ。
 
-从源码运行测试与打包需要 Node.js 22 或更高版本及 npm；仅安装 `.vsix` 使用不需要单独安装 Node.js。
+---
+
+<a id="reference"></a>
+## 设置与排障
+
+<details>
+<summary><strong>全部设置 · qoderBridge.*</strong></summary>
+
+| 设置 | 类型 | 默认值 | 用途与范围 |
+| :--- | :--- | :--- | :--- |
+| `qoderBridge.cliPath` | `string` | `""` | CLI 可执行文件路径；留空依次查 `QODER_CLI_PATH`、`PATH`。 |
+| `qoderBridge.modelOverrides` | `object` | `{}` | 按模型 ID 保存 `contextWindow`、`contextWindowPolicy`、`reasoningEffort`。 |
+| `qoderBridge.includePartialMessages` | `boolean` | `true` | 支持时流式显示文本与思考增量。 |
+| `qoderBridge.nativeToolLoop` | `boolean` | `true` | 通过回环 MCP 接入 VS Code 工具；关闭后不提供宿主工具。 |
+| `qoderBridge.nativeToolResultTimeoutMs` | `number` | `300000` | 等待宿主工具结果，`5000`–`1800000` 毫秒。 |
+| `qoderBridge.sdkIdleTimeoutMs` | `number` | `300000` | CLI 无有效进展的时限，`30000`–`1800000` 毫秒；等待宿主工具时暂停。 |
+| `qoderBridge.debugLogging` | `boolean` | `true` | 在「输出 → Qoder Bridge」记录诊断元数据。 |
+| `qoderBridge.maxNativeTools` | `number` | `128` | 每次请求最多暴露 `8`–`128` 个工具，优先保留终端和核心编码工具。 |
+| `qoderBridge.maxInlineReferenceChars` | `number` | `24000` | 选区或粘贴文本的内联上限，`0`–`100000` 字符。 |
+
+</details>
+
+<details>
+<summary><strong>命令面板与控制中心快捷入口</strong></summary>
+
+点状态栏的 **Qoder** 打开控制中心，或在命令面板搜索 `Qoder`。
+
+| 命令面板 | 命令 ID | 用途 |
+| :--- | :--- | :--- |
+| `Qoder: Open Control Center` | `qoderBridge.openControlCenter` | 查看账号、调整模型和高级设置。 |
+| `Qoder: Show Usage` | `qoderBridge.showUsage` | 打开同一面板查看用量。 |
+| `Qoder: Refresh Model Catalog` | `qoderBridge.refreshModels` | 重新拉取当前账号的模型。 |
+| `Qoder: Set Personal Access Token` | `qoderBridge.setPat` | 保存或更换 PAT。 |
+| `Qoder: Clear Personal Access Token` | `qoderBridge.clearPat` | 删除已保存的 PAT。 |
+
+</details>
+
+<details>
+<summary><strong>FAQ · 工具超限、找不到 CLI、账号不对、升级后没变化</strong></summary>
+
+**128 tools，关哪些？** 在 Chat 工具栏取消本次用不到的工具或 MCP 服务。如果提示里写着 `qoderBridge.maxNativeTools`，才是桥接在裁剪本次请求；同一上限只提醒一次。调高它不能绕过 VS Code 的限制。
+
+**`qodercli not found`？** 在扩展所在环境执行 `qodercli --version` 和 `qodercli status -o json`。查找顺序是 `qoderBridge.cliPath` → `QODER_CLI_PATH` → `PATH`。显式路径无效时不会继续搜索，请改正或清空。
+
+**本地已登录，为什么用的不是这个账号？** 优先级是 SecretStorage 里的 PAT → 环境变量 `QODER_PERSONAL_ACCESS_TOKEN` → 本地登录。清除已保存的 PAT 后仍被覆盖？移除宿主环境变量，重启扩展宿主，再执行 `qodercli login`。
+
+**更新 CLI 后，模型或流式输出没变化？** 扩展不代装 CLI。用原安装渠道升级 `qodercli`，核对控制中心的路径和版本，执行 `Developer: Reload Window`，再运行 `Qoder: Refresh Model Catalog`。实时目录不可用时会尝试 `qodercli --list-models`，再回退到内置列表。
+
+</details>
+
+<details>
+<summary><strong>开发与打包 · 从源码生成通用 VSIX</strong></summary>
+
+使用 Node.js 22 和 npm，与 CI 一致。
 
 ```sh
-npm install
-npm run check
+npm ci
+npx tsc --noEmit
 npm test
 npm run package
 ```
 
-`npm test` 覆盖协议参数、回环 MCP 鉴权/取消/并发挂起、子进程取消与清理、模型目录、控制中心、状态栏、打包卫生、esbuild 单文件体积等；测试使用确定性的假 `qodercli` 可执行文件与真实本地回环 HTTP。真实账号 smoke（消耗少量额度）使用本机登录或 PAT：
+测试用模拟的 `qodercli` 和真实回环 HTTP 验证流式输出、工具往返、取消与清理。打包脚本检查产物，不打入 `node_modules`、`docs` 或 `README.en.md`，也不接受 `--target`。
 
-```sh
-npm run smoke
-# 或指定 CLI / PAT
-QODER_CLI_PATH=/path/to/qodercli QODER_PERSONAL_ACCESS_TOKEN='你的PAT' npm run smoke
-```
+</details>
 
-`smoke` 使用 `-m Fast` 驱动真实的 `CliSession` + `LoopbackMcpServer`：验证文本回复、`bridge_ping` MCP 往返、`--tools ""` 与仅暴露 `bridge_ping`、进程清理，无残留 `qodercli`。
+## 许可与声明
 
-按 `F5` 可启动 Extension Development Host。
-
-## 许可证
-
-MIT
+[MIT](https://github.com/qianxunslimg/qoder-vscode-bridge/blob/main/LICENSE) · 社区独立维护的非官方桥接扩展，不隶属于 Qoder，也不代表 Qoder 团队。
