@@ -265,20 +265,34 @@ test('renders the restored Webview with strict CSP, nonce scripts, and accessibl
     assert.ok(html.includes(`<script nonce="${nonceMatch[1]}">`));
     assert.ok(html.includes('acquireVsCodeApi()'));
 
+    const detailsTagSource = html.match(/'<details[^']*'/)?.[0];
+    assert.ok(detailsTagSource, 'missing <details> tag source');
+    assert.equal(/\sopen\b/.test(detailsTagSource), false, '<details> must be collapsed by default');
+    assert.ok(html.includes('let settingsOpen = false;'));
+
     for (const marker of [
       'Qoder 设置',
       '全局设置',
+      '高级设置（排障 / 超时）',
+      '点击展开 · qoderBridge.*',
+      '<summary class="settings-summary"',
+      'data-action="openSettings"',
+      '<button type="button" data-action="openSettings">在设置中打开</button>',
+      'settingsDetails.open = settingsOpen;',
+      "settingsDetails.addEventListener('toggle'",
       "settingCheckbox('nativeToolLoop'",
       "settingCheckbox('includePartialMessages'",
+      "settingCheckbox('debugLogging'",
       "settingNumber('nativeToolResultTimeoutMs'",
       "settingNumber('sdkIdleTimeoutMs'",
       "settingNumber('maxNativeTools'",
+      "settingNumber('maxInlineReferenceChars'",
+      'event.stopPropagation();',
       'data-model-setting="contextWindow"',
       'data-model-setting="reasoningEffort"',
       'data-action="resetModel"',
       'data-action="refreshModels"',
       'data-action="refreshUsage"',
-      'data-action="openSettings"',
       'role="progressbar"',
       'aria-valuenow',
       'aria-label="搜索模型名称或 ID"',
@@ -713,7 +727,7 @@ test('delegates openSettings, PAT, and log actions safely', async () => {
     await waitFor(() => harness.executed.length === 1);
     assert.deepEqual(harness.executed[0], [
       'workbench.action.openSettings',
-      '@ext:qianxunslimg.qoder-vscode-bridge',
+      'qoderBridge',
     ]);
     panel.send({ type: 'setPat' });
     await waitFor(() => harness.executed.length === 2);

@@ -378,7 +378,7 @@ export class QoderControlCenter implements vscode.Disposable {
       case 'openSettings':
         await vscode.commands.executeCommand(
           'workbench.action.openSettings',
-          '@ext:qianxunslimg.qoder-vscode-bridge',
+          'qoderBridge',
         );
         return;
       case 'openRepository':
@@ -891,6 +891,17 @@ export class QoderControlCenter implements vscode.Disposable {
     .model-footer-actions { display: inline-flex; align-items: center; gap: 8px; }
     .model-reset { padding: 3px 7px; font-size: 10px; }
     .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 9px 16px; }
+    .settings-panel { padding: 0; }
+    .settings-summary { display: flex; align-items: center; gap: 8px; padding: 11px 14px; cursor: pointer; list-style: none; user-select: none; border-radius: 10px; }
+    .settings-summary::-webkit-details-marker { display: none; }
+    .settings-summary:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+    .settings-chevron { display: inline-block; color: var(--muted); font-size: 10px; transition: transform .15s ease; }
+    .settings-panel[open] .settings-chevron { transform: rotate(90deg); }
+    .settings-panel[open] .settings-summary { border-bottom: 1px solid var(--line); border-radius: 10px 10px 0 0; margin-bottom: 10px; }
+    .settings-summary-title { font-size: 14px; font-weight: 650; }
+    .settings-summary-subtitle { font-size: 11px; }
+    .settings-summary button { margin-left: auto; }
+    .settings-body { padding: 0 14px 12px; }
     .setting-row { display: inline-flex; align-items: center; gap: 7px; }
     .setting-number { display: inline-flex; align-items: center; justify-content: space-between; gap: 8px; }
     .empty { padding: 16px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 8px; }
@@ -916,7 +927,7 @@ export class QoderControlCenter implements vscode.Disposable {
     .usage-session strong { color: var(--text); }
     .spinner { width: 10px; height: 10px; display: inline-block; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: qoder-spin .8s linear infinite; vertical-align: -1px; }
     @keyframes qoder-spin { to { transform: rotate(360deg); } }
-    @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } .model { transition: none; } }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } .model { transition: none; } .settings-chevron { transition: none; } }
     .repo-link { padding: 0; border: 0; background: transparent; color: var(--vscode-textLink-foreground, #3794ff); font-size: 11px; }
     .repo-link:hover { color: var(--text); border: 0; }
     .usage-empty { color: var(--muted); }
@@ -943,6 +954,7 @@ export class QoderControlCenter implements vscode.Disposable {
     const vscode = acquireVsCodeApi();
     let currentState;
     let query = '';
+    let settingsOpen = false;
     const feedback = (message, error = false) => {
       const element = document.getElementById('feedback');
       element.textContent = message;
@@ -1123,26 +1135,36 @@ export class QoderControlCenter implements vscode.Disposable {
       const active = document.activeElement;
       const focusedSearch = active?.dataset?.search === 'models';
       const selection = focusedSearch ? [active.selectionStart, active.selectionEnd] : undefined;
+      const existingSettings = document.getElementById('globalSettings');
+      if (existingSettings) settingsOpen = existingSettings.open;
       document.getElementById('app').innerHTML =
         '<section class="section account"><div class="account-title"><h2>账号</h2><span class="status"><span class="dot ' + (verified ? 'good' : '') + '"></span>' + escapeHtml(connectionLabel) + '</span></div>' +
           '<div class="actions"><button data-action="setPat">' + (state.patConfigured ? '更换 PAT' : '配置 PAT') + '</button>' + (state.patConfigured ? '<button class="danger" data-action="clearPat">清除 PAT</button>' : '') + '</div>' +
           '<div class="account-details">' + accountFacts.join('') + '</div>' + accountWarnings + '</section>' +
         (config.nativeToolLoop === false ? '<div class="notice warn">工具调用已关闭，可在全局设置或高级设置中启用。</div>' : '') +
         '<section class="section"><div class="section-head"><h2>用量</h2><div class="usage-actions">' + usageStateLabel + '<button class="usage-refresh" data-action="refreshUsage"' + (usageLoading ? ' disabled' : '') + '>' + escapeHtml(usageButtonLabel) + '</button></div></div>' + usageMarkup(state) + '</section>' +
-        '<section class="section"><div class="section-head"><h2>全局设置</h2><span class="muted">写入用户设置（qoderBridge.*）</span></div><div class="settings-grid">' +
-          settingCheckbox('nativeToolLoop', '原生工具循环', config.nativeToolLoop !== false) +
-          settingCheckbox('includePartialMessages', '流式增量消息', config.includePartialMessages !== false) +
-          settingCheckbox('debugLogging', '调试日志', config.debugLogging === true) +
-          settingNumber('nativeToolResultTimeoutMs', '工具结果超时（毫秒）', config.nativeToolResultTimeoutMs, 5000, 1800000) +
-          settingNumber('sdkIdleTimeoutMs', 'CLI 空闲超时（毫秒）', config.sdkIdleTimeoutMs, 30000, 1800000) +
-          settingNumber('maxNativeTools', '最大原生工具数', config.maxNativeTools, 8, 128) +
-          settingNumber('maxInlineReferenceChars', '内联引用最大字符数', config.maxInlineReferenceChars, 0, 100000) +
-        '</div></section>' +
+        '<details class="section settings-panel" id="globalSettings"' + (settingsOpen ? ' open' : '') + '>' +
+          '<summary class="settings-summary"><span class="settings-chevron" aria-hidden="true">▸</span><span class="settings-summary-title">高级设置（排障 / 超时）</span><span class="muted settings-summary-subtitle">点击展开 · qoderBridge.*</span><button type="button" data-action="openSettings">在设置中打开</button></summary>' +
+          '<div class="settings-body"><div class="settings-grid">' +
+            settingCheckbox('nativeToolLoop', '原生工具循环', config.nativeToolLoop !== false) +
+            settingCheckbox('includePartialMessages', '流式增量消息', config.includePartialMessages !== false) +
+            settingCheckbox('debugLogging', '调试日志', config.debugLogging === true) +
+            settingNumber('nativeToolResultTimeoutMs', '工具结果超时（毫秒）', config.nativeToolResultTimeoutMs, 5000, 1800000) +
+            settingNumber('sdkIdleTimeoutMs', 'CLI 空闲超时（毫秒）', config.sdkIdleTimeoutMs, 30000, 1800000) +
+            settingNumber('maxNativeTools', '最大原生工具数', config.maxNativeTools, 8, 128) +
+            settingNumber('maxInlineReferenceChars', '内联引用最大字符数', config.maxInlineReferenceChars, 0, 100000) +
+          '</div></div>' +
+        '</details>' +
         '<section class="section"><div class="section-head"><h2>模型目录<span class="model-count">' + escapeHtml(String(totalModels)) + ' 个</span></h2><div class="actions"><button data-action="refreshModels">刷新</button><input type="search" aria-label="搜索模型名称或 ID" placeholder="搜索名称或 ID" value="' + escapeHtml(query) + '" data-search="models" /></div></div>' +
           (state.catalogStatus === 'loading' ? '<div class="catalog-state" role="status"><span class="spinner"></span> 正在读取模型目录…</div>' : state.catalogMessage ? '<div role="status" class="catalog-state' + (state.catalogStatus === 'error' ? ' warn' : '') + '">' + escapeHtml(state.catalogMessage) + '</div>' : '') +
           (models.length ? '<div class="models">' + models.map(renderModel).join('') + '</div>' : '<div class="empty">没有匹配的模型。</div>') +
         '</section>';
       catalogButtons(state.catalogStatus === 'loading');
+      const settingsDetails = document.getElementById('globalSettings');
+      if (settingsDetails) {
+        settingsDetails.open = settingsOpen;
+        settingsDetails.addEventListener('toggle', () => { settingsOpen = settingsDetails.open; });
+      }
       if (focusedSearch) {
         const search = document.querySelector('[data-search="models"]');
         search?.focus();
@@ -1153,6 +1175,7 @@ export class QoderControlCenter implements vscode.Disposable {
       const target = event.target.closest('[data-action]');
       if (!target || target.disabled) return;
       event.preventDefault();
+      event.stopPropagation();
       if (target.dataset.action === 'refreshUsage') {
         target.disabled = true;
         target.textContent = '读取中…';
