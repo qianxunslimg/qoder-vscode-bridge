@@ -154,16 +154,23 @@ export class QoderUsageStatusBar implements vscode.Disposable {
     const unit = primary.unit || 'credits';
     const hasTotal = typeof primary.total === 'number' && Number.isFinite(primary.total) && primary.total > 0;
     const hasUsed = typeof primary.used === 'number' && Number.isFinite(primary.used);
-    let remaining: number | undefined;
-    if (typeof primary.remaining === 'number' && Number.isFinite(primary.remaining)) {
-      remaining = primary.remaining;
-    } else if (hasUsed && hasTotal) {
-      remaining = Math.max(0, (primary.total as number) - (primary.used as number));
+    const hasRemaining = typeof primary.remaining === 'number' && Number.isFinite(primary.remaining);
+    let used: number | undefined;
+    if (hasUsed) {
+      used = Math.max(0, primary.used as number);
+    } else if (hasRemaining && hasTotal) {
+      used = Math.max(0, (primary.total as number) - (primary.remaining as number));
     }
-    if (remaining !== undefined && hasTotal) {
-      this.item.text = `Qoder ${formatCredits(remaining)} / ${formatCredits(primary.total as number)}`;
+    let remaining: number | undefined;
+    if (hasRemaining) {
+      remaining = primary.remaining;
+    } else if (used !== undefined && hasTotal) {
+      remaining = Math.max(0, (primary.total as number) - used);
+    }
+    if (used !== undefined && hasTotal) {
+      this.item.text = `Qoder 已用 ${formatCredits(used)} / ${formatCredits(primary.total as number)}`;
     } else if (remaining !== undefined) {
-      this.item.text = `Qoder ${formatCredits(remaining)} ${unit}`;
+      this.item.text = `Qoder 剩 ${formatCredits(remaining)} ${unit}`;
     } else if (typeof primary.percentage === 'number' && Number.isFinite(primary.percentage)) {
       this.item.text = `Qoder ${Math.round(primary.percentage)}% 已用`;
     } else {
