@@ -87,7 +87,6 @@ interface ControlCenterState {
   readonly extensionVersion: string;
   readonly patConfigured: boolean;
   readonly workspace: string | undefined;
-  readonly account: AccountSnapshot;
   readonly loadedFromQoder: boolean;
   readonly catalogStatus: 'idle' | 'loading' | 'loaded' | 'error';
   readonly catalogMessage?: string;
@@ -251,7 +250,7 @@ export class QoderControlCenter implements vscode.Disposable {
   private catalogStatus: ControlCenterState['catalogStatus'] = 'idle';
   private catalogMessage: string | undefined;
   private settingUpdates: Promise<void> = Promise.resolve();
-  private lastAccount: AccountSnapshot | undefined;
+  private lastAccount: AccountSnapshot = {};
   private accountRequestId = 0;
   private accountRefresh: Promise<void> | undefined;
 
@@ -301,6 +300,7 @@ export class QoderControlCenter implements vscode.Disposable {
       this.catalogRequestId += 1;
       this.catalogStatus = 'idle';
       this.catalogMessage = undefined;
+      this.invalidateAccount();
       this.panel = undefined;
       this.latestState = undefined;
     }, undefined, subscriptions);
@@ -321,9 +321,7 @@ export class QoderControlCenter implements vscode.Disposable {
   public dispose(): void {
     this.usageRequestId += 1;
     this.catalogRequestId += 1;
-    this.accountRequestId += 1;
-    this.lastAccount = undefined;
-    this.accountRefresh = undefined;
+    this.invalidateAccount();
     this.panel?.dispose();
     this.panel = undefined;
     this.latestState = undefined;
@@ -344,9 +342,7 @@ export class QoderControlCenter implements vscode.Disposable {
   public accountChanged(): void {
     this.usageRequestId += 1;
     this.catalogRequestId += 1;
-    this.accountRequestId += 1;
-    this.lastAccount = undefined;
-    this.accountRefresh = undefined;
+    this.invalidateAccount();
     this.catalogStatus = 'idle';
     this.catalogMessage = undefined;
     if (!this.panel) {
@@ -358,7 +354,6 @@ export class QoderControlCenter implements vscode.Disposable {
       void this.postState({
         ...previous,
         patConfigured: false,
-        account: {},
         loadedFromQoder: false,
         catalogStatus: 'loading',
         catalogMessage: undefined,
@@ -392,18 +387,20 @@ export class QoderControlCenter implements vscode.Disposable {
         await this.sendState(false);
         void this.sendStateWithUsage({ refreshCatalog: true, forceUsage: false });
         return;
+      case 'refreshAccount':
+        await this.refreshAccount(true);
+        return;
       case 'refreshModels':
         await this.refreshCatalog(true);
         return;
       case 'refreshUsage':
+        void this.refreshAccount(true);
         void this.sendStateWithUsage({ refreshCatalog: false, forceUsage: true });
         return;
       case 'setPat':
         this.usageRequestId += 1;
         this.catalogRequestId += 1;
-        this.accountRequestId += 1;
-        this.lastAccount = undefined;
-        this.accountRefresh = undefined;
+        this.invalidateAccount();
         this.catalogStatus = 'idle';
         this.catalogMessage = undefined;
         await vscode.commands.executeCommand('qoderBridge.setPat');
@@ -414,9 +411,7 @@ export class QoderControlCenter implements vscode.Disposable {
       case 'clearPat':
         this.usageRequestId += 1;
         this.catalogRequestId += 1;
-        this.accountRequestId += 1;
-        this.lastAccount = undefined;
-        this.accountRefresh = undefined;
+        this.invalidateAccount();
         this.catalogStatus = 'idle';
         this.catalogMessage = undefined;
         await vscode.commands.executeCommand('qoderBridge.clearPat');
@@ -657,8 +652,13 @@ export class QoderControlCenter implements vscode.Disposable {
     return { turnCount: 0, totalCredits: 0 };
   }
 
-  private async accountSnapshot(): Promise<AccountSnapshot> {
-    const provider = this.provider as Partial<QoderModelProvider>;
+  private invalidateAccount(): void {
+    this.accountRequestId += 1;
+    this.lastAccount = {};
+    this.accountRefresh = undefined;
+  }
+
+  private async accountSnapshot(force: boolean): Promise<AccountSnapshot> {
     const account: {
       cliPath?: string;
       cliVersion?: string;
@@ -671,43 +671,31 @@ export class QoderControlCenter implements vscode.Disposable {
       emailMasked?: string;
       statusError?: string;
     } = {};
-    const probePromise = typeof provider.getProbeInfo === 'function'
-      ? withTimeout(
-          Promise.resolve().then(() => provider.getProbeInfo!(false)),
-          'qodercli 探测',
-        )
-      : Promise.resolve(undefined);
-    const statusPromise = typeof provider.getCliStatus === 'function'
-      ? withTimeout(
-          Promise.resolve().then(() => provider.getCliStatus!(false)),
-          'qodercli status ',
-        )
-      : Promise.resolve(undefined);
-    const [probe, status] = await Promise.allSettled([probePromise, statusPromise]);
+    const [probe, status] = await Promise.allSettled([
+      withTimeout(Promise.resolve().then(() => this.provider.getProbeInfo(force)), 'qodercli 探测'),
+      withTimeout(Promise.resolve().then(() => this.provider.getCliStatus(force, { ignorePat: true })), 'qodercli status '),
+    ]);
     if (probe.status === 'fulfilled' && probe.value) {
       account.cliPath = probe.value.cliPath;
       account.cliVersion = probe.value.version;
     } else if (probe.status === 'rejected') {
-      account.probeError = sanitizeMessage(probe.reason);
+      account.probeError = sanitizeMessage(probe.reason) || '探测失败';
     }
-    if (status.status === 'fulfilled' && status.value) {
-      account.loggedIn = status.value.loggedIn === true;
+    if (status.status === 'fulfilled' && typeof status.value?.loggedIn === 'boolean') {
+      account.loggedIn = status.value.loggedIn;
       if (status.value.version) account.cliVersion = account.cliVersion ?? status.value.version;
       if (status.value.authSource) account.authSource = status.value.authSource;
       if (status.value.accountType) account.accountType = status.value.accountType;
       if (status.value.loginMethod) account.loginMethod = status.value.loginMethod;
       if (status.value.userType) account.userType = status.value.userType;
       account.emailMasked = maskEmail(status.value.email);
-    } else if (status.status === 'rejected') {
-      account.statusError = sanitizeMessage(status.reason);
+    } else {
+      account.statusError = status.status === 'rejected' ? sanitizeMessage(status.reason) || '状态读取失败' : '未返回登录状态';
     }
     return account;
   }
 
-  private async state(
-    allowNetwork = true,
-    account: AccountSnapshot = this.lastAccount ?? {},
-  ): Promise<ControlCenterState> {
+  private async state(allowNetwork: boolean): Promise<ControlCenterState> {
     const provider = this.provider as Partial<QoderModelProvider>;
     const catalogPromise = provider.getCatalogSnapshot
       ? withTimeout(
@@ -725,7 +713,6 @@ export class QoderControlCenter implements vscode.Disposable {
       extensionVersion: packageVersion(),
       patConfigured: Boolean(pat && String(pat).trim()),
       workspace,
-      account,
       loadedFromQoder: snapshot.loadedFromQoder,
       catalogStatus: this.catalogStatus,
       catalogMessage: this.catalogMessage,
@@ -751,7 +738,8 @@ export class QoderControlCenter implements vscode.Disposable {
       return;
     }
     this.latestState = state;
-    await this.panel.webview.postMessage({ type: 'state', state });
+    // A slow catalog read must not overwrite a newer CLI result.
+    await this.panel.webview.postMessage({ type: 'state', state: { ...state, account: this.lastAccount } });
   }
 
   private async sendState(allowNetwork = false): Promise<void> {
@@ -781,45 +769,24 @@ export class QoderControlCenter implements vscode.Disposable {
     if (this.panel) void this.refreshAccount();
   }
 
-  private refreshAccount(): Promise<void> {
-    if (!this.panel) {
-      return Promise.resolve();
-    }
-    if (this.accountRefresh) {
-      return this.accountRefresh;
-    }
-    const accountRequestId = this.accountRequestId;
-    let task: Promise<void>;
-    task = (async () => {
+  private refreshAccount(force = false): Promise<void> {
+    if (!this.panel) return Promise.resolve();
+    if (force) this.invalidateAccount();
+    if (this.accountRefresh) return this.accountRefresh;
+
+    const requestId = this.accountRequestId;
+    const task = (async () => {
       let account: AccountSnapshot;
       try {
-        account = await this.accountSnapshot();
-      } catch {
-        return;
-      }
-      if (accountRequestId !== this.accountRequestId || !this.panel) return;
-      this.lastAccount = account;
-      try {
-        const next = await this.state(false, account);
-        if (accountRequestId !== this.accountRequestId || !this.panel) return;
-        const previous = this.latestState;
-        await this.postState({
-          ...next,
-          catalogStatus: this.catalogStatus,
-          catalogMessage: this.catalogMessage,
-          usageStatus: previous?.usageStatus ?? next.usageStatus,
-          usageMessage: previous?.usageMessage,
-          usageUpdatedAt: previous?.usageUpdatedAt,
-          usage: previous?.usage,
-        });
+        if (force && this.latestState) await this.postState(this.latestState);
+        account = await this.accountSnapshot(force);
       } catch (error) {
-        if (accountRequestId !== this.accountRequestId || !this.panel) return;
-        await this.panel.webview.postMessage({
-          type: 'error',
-          message: sanitizeMessage(error),
-        });
+        account = { statusError: sanitizeMessage(error) || '状态读取失败' };
       }
-    })().catch(() => undefined).finally(() => {
+      if (requestId !== this.accountRequestId || !this.panel) return;
+      this.lastAccount = account;
+      if (this.latestState) await this.postState(this.latestState);
+    })().finally(() => {
       if (this.accountRefresh === task) this.accountRefresh = undefined;
     });
     this.accountRefresh = task;
@@ -827,6 +794,7 @@ export class QoderControlCenter implements vscode.Disposable {
   }
 
   private async refreshCatalog(force: boolean): Promise<void> {
+    if (force) void this.refreshAccount(true);
     if (!this.panel || this.catalogStatus === 'loading') return;
     const requestId = ++this.catalogRequestId;
     this.catalogStatus = 'loading';
@@ -844,13 +812,11 @@ export class QoderControlCenter implements vscode.Disposable {
       const next = await this.state(!force);
       if (!this.panel || requestId !== this.catalogRequestId) return;
       this.catalogStatus = next.loadedFromQoder ? 'loaded' : 'error';
-      const canAuth = next.patConfigured || next.account.loggedIn === true;
       this.catalogMessage = next.loadedFromQoder
         ? '目录已更新'
-        : !canAuth ? '未登录：请运行 qodercli login 或配置 PAT'
-          : next.account.statusError || next.account.probeError
-            ? 'qodercli 连接失败，当前显示备用模型，可重试'
-            : '目录读取失败，当前显示备用模型，可重试';
+        : this.lastAccount.statusError || this.lastAccount.probeError
+          ? 'qodercli 连接失败，当前显示备用模型，可重试'
+          : '目录读取失败，当前显示备用模型，可重试';
       const previous = this.latestState;
       await this.postState({
         ...next,
@@ -950,18 +916,19 @@ export class QoderControlCenter implements vscode.Disposable {
   <style>
     :root { --bg: var(--vscode-editor-background, #1e1e1e); --panel: var(--vscode-sideBar-background, #252526); --panel-2: var(--vscode-input-background, #3c3c3c); --line: var(--vscode-widget-border, var(--vscode-panel-border, #454545)); --muted: var(--vscode-descriptionForeground, #a6a6a6); --text: var(--vscode-foreground, #cccccc); --accent: var(--vscode-focusBorder, #007fd4); --good: var(--vscode-testing-iconPassed, #4caf50); --warn: var(--vscode-editorWarning-foreground, #cca700); }
     * { box-sizing: border-box; }
-    body { color-scheme: dark; margin: 0; padding: 16px 20px 28px; background: var(--bg); color: var(--text); font: 12px/1.45 var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); }
+    html, body { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; }
+    body { overflow-wrap: anywhere; color-scheme: dark; margin: 0; padding: 16px 20px 28px; background: var(--bg); color: var(--text); font: 12px/1.45 var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); }
     body.vscode-light, body.vscode-high-contrast-light { color-scheme: light; }
     body.vscode-high-contrast, body.vscode-high-contrast-light { --line: var(--vscode-contrastBorder, var(--text)); }
-    .shell { max-width: 1500px; margin: 0 auto; }
-    header { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 14px; }
+    .shell { min-width: 0; max-width: 1500px; margin: 0 auto; }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 14px; }
     h1 { margin: 0 0 2px; font-size: 19px; letter-spacing: -0.02em; }
     h2 { margin: 0; font-size: 14px; }
     h3 { margin: 0 0 6px; font-size: 13px; }
     .subtitle, .muted { color: var(--muted); }
     .subtitle { font-size: 11px; }
-    .actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
-    button, select, input { color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; font: inherit; }
+    .actions { display: flex; min-width: 0; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+    button, select, input { max-width: 100%; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; font: inherit; }
     button { cursor: pointer; }
     button:hover { border-color: var(--accent); }
     button.primary { background: var(--vscode-button-background, #0e639c); color: var(--vscode-button-foreground, #fff); border-color: var(--vscode-contrastBorder, transparent); }
@@ -974,47 +941,46 @@ export class QoderControlCenter implements vscode.Disposable {
     select { min-width: 145px; }
     input[type=number] { width: 110px; }
     input[type=search] { width: 220px; }
-    .status { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; }
+    .status { display: inline-flex; flex-wrap: wrap; min-width: 0; align-items: center; gap: 7px; color: var(--muted); padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); display: inline-block; }
     .dot.good { background: var(--good); }
-    .section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+    .section { min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
     .section { padding: 12px 14px; margin-bottom: 12px; }
-    .section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    .section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
     .auth-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-    .auth-card { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
+    .auth-card { min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
     .auth-card.active { border-color: var(--good); }
     .auth-title { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
     .auth-title h3, .auth-card p, .auth-card .catalog-state { margin: 0; }
-    .auth-badge { padding: 2px 7px; border-radius: 999px; font-size: 10px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+    .auth-badge { padding: 2px 7px; border-radius: 999px; font-size: 10px; border: 1px solid var(--line); color: var(--muted); }
     .auth-badge.active { border-color: var(--good); color: var(--good); }
     .auth-badge.warn { border-color: var(--warn); color: var(--warn); }
     .auth-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 14px; margin: 0; font-size: 11px; }
     .auth-meta dt { color: var(--muted); }
-    .auth-meta dd { margin: 0; }
+    .auth-meta dd { min-width: 0; margin: 0; }
     .auth-actions { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); display: flex; gap: 8px; flex-wrap: wrap; }
     .model-count { color: var(--muted); font-size: 11px; font-weight: 400; margin-left: 6px; }
-    .models { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; align-items: start; }
-    .model { align-self: start; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); transition: border-color .16s ease; }
+    .models { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 12px; align-items: start; }
+    .model { min-width: 0; align-self: start; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); transition: border-color .16s ease; }
     .model:hover { border-color: var(--accent); }
     .model-title { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
     .model-heading { display: flex; align-items: baseline; gap: 9px; min-width: 0; flex-wrap: wrap; }
     .model-name { font-size: 16px; line-height: 1.2; font-weight: 650; letter-spacing: -0.01em; }
     .model-id { color: var(--muted); font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
     .model-meta { display: flex; flex-wrap: wrap; gap: 5px 14px; margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
-    .model-meta span { white-space: nowrap; }
     .model-meta strong { color: var(--text); font-weight: 600; }
     .model-controls { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 9px; margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--line); }
     .model-controls.single { grid-template-columns: minmax(0, 1fr); }
-    .model-control { display: grid; gap: 5px; color: var(--muted); font-size: 10px; }
+    .model-control { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; color: var(--muted); font-size: 10px; }
     .model-control > span { letter-spacing: .01em; }
     .model-control select { width: 100%; min-width: 0; min-height: 30px; padding: 5px 8px; color: var(--text); }
     .model-control select:disabled { opacity: .7; cursor: not-allowed; }
-    .model-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 10px; color: var(--muted); font-size: 10px; }
-    .model-footer-actions { display: inline-flex; align-items: center; gap: 8px; }
+    .model-footer { flex-wrap: wrap; display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 10px; color: var(--muted); font-size: 10px; }
+    .model-footer-actions { flex-wrap: wrap; display: inline-flex; align-items: center; gap: 8px; }
     .model-reset { padding: 3px 7px; font-size: 10px; }
-    .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 9px 16px; }
+    .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 9px 16px; }
     .settings-panel { padding: 0; }
-    .settings-summary { display: flex; align-items: center; gap: 8px; padding: 11px 14px; cursor: pointer; list-style: none; user-select: none; border-radius: 10px; }
+    .settings-summary { flex-wrap: wrap; display: flex; align-items: center; gap: 8px; padding: 11px 14px; cursor: pointer; list-style: none; user-select: none; border-radius: 10px; }
     .settings-summary::-webkit-details-marker { display: none; }
     .settings-summary:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
     .settings-chevron { display: inline-block; color: var(--muted); font-size: 10px; transition: transform .15s ease; }
@@ -1025,7 +991,7 @@ export class QoderControlCenter implements vscode.Disposable {
     .settings-summary button { margin-left: auto; }
     .settings-body { padding: 0 14px 12px; }
     .setting-row { display: inline-flex; align-items: center; gap: 7px; }
-    .setting-number { display: inline-flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .setting-number { flex-wrap: wrap; display: inline-flex; align-items: center; justify-content: space-between; gap: 8px; }
     .empty { padding: 16px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 8px; }
     .notice { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); margin-bottom: 10px; }
     .notice.warn { border-color: var(--warn); }
@@ -1040,7 +1006,7 @@ export class QoderControlCenter implements vscode.Disposable {
     .usage-progress { height: 7px; margin: 1px 0 2px; background: var(--line); border-radius: 99px; overflow: hidden; }
     .usage-progress span { display: block; height: 100%; background: var(--good); border-radius: inherit; }
     .usage-meta { color: var(--muted); font-size: 11px; }
-    .usage-actions { display: inline-flex; align-items: center; gap: 8px; }
+    .usage-actions { flex-wrap: wrap; display: inline-flex; align-items: center; gap: 8px; }
     .usage-state { color: var(--muted); font-size: 11px; }
     .usage-state.good { color: var(--good); }
     .usage-state.warn { color: var(--warn); }
@@ -1054,8 +1020,9 @@ export class QoderControlCenter implements vscode.Disposable {
     .repo-link:hover { color: var(--text); border: 0; }
     .usage-empty { color: var(--muted); }
     @media (max-width: 900px) { body { padding: 14px; } .usage-topline { align-items: flex-start; flex-direction: column; gap: 5px; } .usage-stats, .usage-meta { justify-content: flex-start; } }
-    @media (max-width: 760px) { .models, .auth-grid { grid-template-columns: 1fr; } }
-    @media (max-width: 620px) { header { align-items: flex-start; flex-direction: column; gap: 4px; } .section-head { flex-wrap: wrap; } .actions { justify-content: flex-start; } }
+    @media (max-width: 840px) { .models { grid-template-columns: minmax(0, 1fr); } }
+    @media (max-width: 720px) { .auth-grid { grid-template-columns: minmax(0, 1fr); } }
+    @media (max-width: 620px) { header { align-items: flex-start; flex-direction: column; gap: 4px; } .actions { justify-content: flex-start; } }
   </style>
 </head>
 <body>
@@ -1222,16 +1189,19 @@ export class QoderControlCenter implements vscode.Disposable {
       const localActive = activeAuth === 'qodercli';
       const patActive = activeAuth === 'pat';
       const cliFailed = account.probeError || account.statusError;
+      const checking = account.loggedIn === undefined && !cliFailed;
+      const loggedOut = account.loggedIn === false;
       const loading = state.catalogStatus === 'loading';
       const verified = activeAuth !== 'none' && state.loadedFromQoder && !loading && state.catalogStatus !== 'error';
       const connectionLabel = loading ? '正在验证…'
-        : activeAuth === 'none' ? (cliFailed ? '状态读取失败' : '未登录')
+        : activeAuth === 'none' ? (cliFailed ? '状态读取失败' : loggedOut ? '未登录' : '检测中…')
           : state.catalogStatus === 'error' ? '连接失败'
             : '当前生效：' + (patActive ? 'PAT' : '本地 qodercli') + (verified ? ' · 已验证' : '');
-      const localBadge = cliFailed || !loggedIn
-        ? '<span class="auth-badge warn">' + (cliFailed ? '探测失败' : '未登录') + '</span>'
-        : localActive ? '<span class="auth-badge active">当前使用</span>' : '<span class="auth-badge">被 PAT 覆盖</span>';
-      const loginStatus = loggedIn ? '已登录' : (cliFailed ? '未知' : '未登录');
+      const localBadge = checking ? '<span class="auth-badge">检测中…</span>'
+        : cliFailed ? '<span class="auth-badge warn">探测失败</span>'
+          : loggedOut ? '<span class="auth-badge warn">未登录</span>'
+            : localActive ? '<span class="auth-badge active">当前使用</span>' : '<span class="auth-badge">被 PAT 覆盖</span>';
+      const loginStatus = loggedIn ? '已登录' : loggedOut ? '未登录' : checking ? '检测中…' : '未知';
       const pathTitle = account.cliPath ? ' title="' + escapeHtml(account.cliPath) + '"' : '';
       const localCard = '<article class="auth-card' + (localActive ? ' active' : '') + '" aria-label="方式一 · 本地 qodercli">' +
         '<div class="auth-title"><h3>本地 qodercli</h3>' + localBadge + '</div>' +
@@ -1243,20 +1213,20 @@ export class QoderControlCenter implements vscode.Disposable {
           (account.userType ? '<dt>用户类型</dt><dd>' + escapeHtml(account.userType) + '</dd>' : '') +
           (account.emailMasked ? '<dt>邮箱</dt><dd>' + escapeHtml(account.emailMasked) + '</dd>' : '') +
         '</dl>' +
-        (!loggedIn && !cliFailed ? '<p>终端运行 <code>qodercli login</code> 登录即可使用。</p>' : '') +
+        (loggedOut && !cliFailed ? '<p>终端运行 <code>qodercli login</code> 登录即可使用。</p>' : '') +
         (account.probeError ? '<div class="catalog-state warn" role="status">qodercli 探测失败：' + escapeHtml(account.probeError) + '</div>' : '') +
         (account.statusError ? '<div class="catalog-state warn" role="status">qodercli status 调用失败：' + escapeHtml(account.statusError) + '</div>' : '') +
-        (patActive ? '<p class="muted">当前身份信息可能来自 PAT 覆盖下的 qodercli status。</p>' : '') +
         '</article>';
       const patCard = '<article class="auth-card' + (patActive ? ' active' : '') + '" aria-label="方式二 · Personal Access Token">' +
         '<div class="auth-title"><h3>PAT（可选覆盖）</h3>' +
           (patActive ? '<span class="auth-badge active">当前使用 · 覆盖本地</span>' : '<span class="auth-badge">未配置</span>') + '</div>' +
-        '<p class="muted">' + (patActive ? '已保存在 VS Code SecretStorage（不回显明文）；清除后自动回退到本地 qodercli 登录。' : '配置后优先于本地 qodercli 登录；适用于 SSH / WSL / 无浏览器环境。') + '</p>' +
+        '<p class="muted">' + (patActive ? '已从 VS Code SecretStorage 或环境变量读取 PAT（不回显明文）；清除后自动回退到本地 qodercli 登录。' : '配置后优先于本地 qodercli 登录；适用于 SSH / WSL / 无浏览器环境。') + '</p>' +
         '<div class="auth-actions"><button class="primary" data-action="setPat">' + (patActive ? '更换 PAT' : '配置 PAT') + '</button>' +
           (patActive ? '<button class="danger" data-action="clearPat">清除 PAT</button>' : '') + '</div>' +
         '</article>';
       return '<section class="section account"><div class="section-head"><h2>账号与认证</h2>' +
-        '<span class="status"><span class="dot' + (verified ? ' good' : '') + '"></span>' + escapeHtml(connectionLabel) + '</span></div>' +
+        '<div class="actions"><span class="status"><span class="dot' + (verified ? ' good' : '') + '"></span>' + escapeHtml(connectionLabel) + '</span>' +
+        '<button data-action="refreshAccount">刷新</button></div></div>' +
         '<div class="auth-grid">' + localCard + patCard + '</div></section>';
     }
     function render(state) {

@@ -607,7 +607,8 @@ export class QoderModelProvider implements vscode.Disposable {
     }
   }
 
-  public async getCliStatus(force = false): Promise<CliStatus> {
+  public async getCliStatus(force = false, options: { ignorePat?: boolean } = {}): Promise<CliStatus> {
+    if (options.ignorePat) return this.cli.status({ force, ignorePat: true });
     const pat = await this.safeGetPat();
     return this.cli.status({ force, authKey: authCacheKey(pat), authToken: pat });
   }

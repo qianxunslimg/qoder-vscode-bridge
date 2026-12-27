@@ -285,6 +285,36 @@ test('loads the live catalog, exposes model information, and refreshes on comman
   }
 });
 
+test('local status bypasses stored and inherited PATs and force bypasses the status cache', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'status.jsonl');
+  const env = {
+    ...process.env,
+    FAKE_QODER_ARGS_FILE: recordFile,
+    QODER_PERSONAL_ACCESS_TOKEN: 'inherited-pat',
+    FAKE_QODER_STATUS_JSON: JSON.stringify({ logged_in: false }),
+  };
+  const client = new QoderCliClient({ configuredPath: () => fake.cliPath, env: () => env });
+  const provider = new QoderModelProvider({ async get() { return 'stored-pat'; } }, () => {}, client);
+  try {
+    await provider.getCliStatus();
+    const local = { ignorePat: true };
+    assert.equal((await provider.getCliStatus(false, local)).loggedIn, false);
+    env.FAKE_QODER_STATUS_JSON = JSON.stringify({ logged_in: true, auth_source: 'local' });
+    assert.equal((await provider.getCliStatus(false, local)).loggedIn, false);
+    const status = await provider.getCliStatus(true, local);
+    assert.equal(status.loggedIn, true);
+    assert.equal(status.authSource, 'local');
+    assert.equal(env.QODER_PERSONAL_ACCESS_TOKEN, 'inherited-pat');
+    assert.deepEqual(fake.readRecords(recordFile).map((record) => record.hasPat), [true, false, false]);
+    env.FAKE_QODER_STATUS_JSON = '{}';
+    await assert.rejects(provider.getCliStatus(true, local), /did not return a login state/);
+  } finally {
+    provider.dispose();
+    rmFake(fake);
+  }
+});
+
 test('requires local qodercli login unless a PAT is supplied and reports status failures', async () => {
   const fake = createFakeQoderCli();
   try {

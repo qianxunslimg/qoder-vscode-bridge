@@ -182,10 +182,11 @@ export function parseCliStatusOutput(output: string): CliStatus {
     throw new Error('qodercli status returned an unexpected payload.');
   }
   const record = parsed as Record<string, unknown>;
+  if (typeof record.logged_in !== 'boolean') throw new Error('qodercli status did not return a login state.');
   const optionalString = (value: unknown): string | undefined =>
     typeof value === 'string' && value.trim() ? value.trim() : undefined;
   return {
-    loggedIn: record.logged_in === true,
+    loggedIn: record.logged_in,
     version: optionalString(record.version),
     authSource: optionalString(record.auth_source),
     accountType: optionalString(record.account_type),
@@ -530,6 +531,7 @@ export class QoderCliClient {
   private readonly now: () => number;
   private probeCache?: CacheEntry<CliProbeInfo>;
   private statusCache?: CacheEntry<CliStatus>;
+  private statusRequestId = 0;
   private modelCache?: CacheEntry<string[]>;
   private sdkCatalogCache?: CacheEntry<readonly unknown[]>;
   private usageCache?: CacheEntry<unknown>;
@@ -580,20 +582,23 @@ export class QoderCliClient {
     return value;
   }
 
-  public async status(options: { force?: boolean; authKey?: string; authToken?: string } = {}): Promise<CliStatus> {
+  public async status(options: { force?: boolean; authKey?: string; authToken?: string; ignorePat?: boolean } = {}): Promise<CliStatus> {
     const cliPath = this.resolveCliPath();
     const now = this.now();
-    const key = `${cliPath}\0${options.authKey ?? 'default'}`;
+    const key = `${cliPath}\0${options.ignorePat ? 'local-only' : options.authKey ?? 'default'}`;
     if (!options.force && this.statusCache?.key === key && now < this.statusCache.expiresAt) {
       return this.statusCache.value;
     }
-    const result = await runCliCommand(cliPath, ['status', '-o', 'json'], authEnv(this.env(), options.authToken), this.timeoutMs);
+    const requestId = ++this.statusRequestId;
+    const env = options.ignorePat ? { ...this.env() } : authEnv(this.env(), options.authToken);
+    if (options.ignorePat) delete env.QODER_PERSONAL_ACCESS_TOKEN;
+    const result = await runCliCommand(cliPath, ['status', '-o', 'json'], env, this.timeoutMs);
     if (result.exitCode !== 0) {
       const detail = firstOutputLine(result.stderr) || firstOutputLine(result.stdout);
       throw new Error(`qodercli status failed${detail ? `: ${detail}` : '.'}`);
     }
     const value = parseCliStatusOutput(result.stdout);
-    this.statusCache = { key, value, expiresAt: now + STATUS_TTL_MS };
+    if (requestId === this.statusRequestId) this.statusCache = { key, value, expiresAt: now + STATUS_TTL_MS };
     return value;
   }
 
@@ -678,12 +683,13 @@ export class QoderCliClient {
   }
 
   public invalidateStatus(): void {
+    this.statusRequestId += 1;
     this.statusCache = undefined;
   }
 
   public clearCache(): void {
     this.probeCache = undefined;
-    this.statusCache = undefined;
+    this.invalidateStatus();
     this.modelCache = undefined;
     this.sdkCatalogCache = undefined;
     this.usageCache = undefined;

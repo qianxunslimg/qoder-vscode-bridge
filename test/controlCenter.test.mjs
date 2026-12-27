@@ -84,12 +84,12 @@ function makeProvider(overrides = {}) {
       if (overrides.refreshModels) return overrides.refreshModels();
       return true;
     },
-    async getProbeInfo() {
-      if (overrides.getProbeInfo) return overrides.getProbeInfo();
+    async getProbeInfo(force) {
+      if (overrides.getProbeInfo) return overrides.getProbeInfo(force);
       return { cliPath: '/usr/local/bin/qodercli', version: '1.1.109', helpAvailable: true };
     },
-    async getCliStatus() {
-      if (overrides.getCliStatus) return overrides.getCliStatus();
+    async getCliStatus(force, options) {
+      if (overrides.getCliStatus) return overrides.getCliStatus(force, options);
       return { ...accountFixture };
     },
     async fetchUsageSnapshot(options) {
@@ -382,6 +382,29 @@ test('highlights PAT over a local login and keeps both PAT actions inside its ca
   assert.match(pat, /data-action="clearPat">清除 PAT/);
 });
 
+test('shows neutral detection rather than a login prompt until local status is known', () => {
+  for (const patConfigured of [false, true]) {
+    const { body, local } = renderWebview({ patConfigured, account: { loggedIn: undefined } });
+    assert.match(body, /账号与认证<\/h2>.*data-action="refreshAccount">刷新<\/button>.*auth-grid/);
+    assert.match(local, /class="auth-badge">检测中…/);
+    assert.match(local, /登录状态<\/dt><dd>检测中…/);
+    assert.doesNotMatch(body, /未登录|qodercli login|auth-badge warn/);
+  }
+});
+
+test('uses shrinkable grids and wrapping headers across narrow pane widths', () => {
+  const html = new QoderControlCenter().html();
+  assert.ok(html.includes('repeat(auto-fit, minmax(min(100%, 360px), 1fr))'));
+  assert.match(html, /@media \(max-width: 840px\) \{ \.models \{ grid-template-columns: minmax\(0, 1fr\)/);
+  assert.match(html, /@media \(max-width: 720px\) \{ \.auth-grid \{ grid-template-columns: minmax\(0, 1fr\)/);
+  for (const selector of ['.shell', '.section', '.auth-card', '.auth-meta dd', '.model', '.model-heading']) {
+    assert.ok(html.split(`${selector} {`)[1].split('}')[0].includes('min-width: 0'), selector);
+  }
+  for (const selector of ['header', '.section-head', '.auth-title', '.status', '.auth-actions']) {
+    assert.ok(html.split(`${selector} {`)[1].split('}')[0].includes('flex-wrap: wrap'), selector);
+  }
+});
+
 test('offers terminal login without highlighting either card when signed out', () => {
   const { body, local } = renderWebview({ patConfigured: false, account: { loggedIn: false } });
   assert.doesNotMatch(body, /auth-card active|dot good|data-action="clearPat"/);
@@ -530,6 +553,96 @@ test('posts cached state immediately before slow CLI probes resolve', async () =
     assert.deepEqual(updated.models.map((model) => model.id), ['gmodel']);
     harness.center.dispose();
   } finally {
+    harness.restore();
+  }
+});
+
+test('a slow catalog cannot replace a newer local login with an empty snapshot', async () => {
+  let finishCatalog;
+  let finishStatus;
+  const harness = createHarness({
+    token: 'stored-pat',
+    provider: {
+      async getCatalogSnapshot({ allowNetwork }) {
+        if (allowNetwork) await new Promise((resolve) => { finishCatalog = resolve; });
+        return { models: [liveModel], loadedFromQoder: true, refreshedAt: 100 };
+      },
+      getCliStatus() { return new Promise((resolve) => { finishStatus = resolve; }); },
+    },
+  });
+  try {
+    harness.center.open();
+    harness.panel().send({ type: 'ready' });
+    await waitFor(() => finishCatalog && finishStatus && harness.latestState()?.usageStatus === 'loaded');
+    assert.deepEqual(harness.latestState().account, {});
+    const reads = harness.provider.calls.catalog;
+    finishStatus(accountFixture);
+    await waitFor(() => harness.latestState().account.loggedIn === true);
+    assert.equal(harness.provider.calls.catalog, reads);
+    finishCatalog();
+    await waitFor(() => harness.latestState().catalogStatus === 'loaded');
+    assert.equal(harness.latestState().account.cliVersion, '1.1.109');
+    assert.equal(harness.latestState().account.emailMasked, 'al***@example.com');
+    assert.equal(harness.latestState().usageStatus, 'loaded');
+  } finally {
+    harness.center.dispose();
+    harness.restore();
+  }
+});
+
+test('explicit refresh supersedes an in-flight check and always checks local status even with a PAT', async () => {
+  const probes = [];
+  const statuses = [];
+  let finishOldStatus;
+  const harness = createHarness({
+    token: 'stored-pat',
+    provider: {
+      getProbeInfo(force) {
+        probes.push(force);
+        return { version: force ? '1.2.6' : '1.1.109' };
+      },
+      getCliStatus(force, options) {
+        statuses.push({ force, ...options });
+        if (!force) return new Promise((resolve) => { finishOldStatus = resolve; });
+        return accountFixture;
+      },
+    },
+  });
+  try {
+    harness.center.open();
+    await waitFor(() => finishOldStatus);
+    harness.panel().send({ type: 'refreshAccount' });
+    await waitFor(() => harness.latestState().account.loggedIn === true);
+    assert.equal(harness.latestState().patConfigured, true);
+    assert.equal(harness.latestState().account.authSource, 'local');
+    assert.equal(harness.latestState().account.emailMasked, 'al***@example.com');
+    finishOldStatus({ loggedIn: false });
+    await flush();
+    assert.equal(harness.latestState().account.cliVersion, '1.2.6');
+    assert.equal(harness.latestState().account.loggedIn, true);
+    harness.panel().send({ type: 'refreshModels' });
+    await waitFor(() => harness.latestState().catalogStatus === 'loaded' && harness.latestState().account.loggedIn);
+    harness.panel().send({ type: 'refreshUsage' });
+    await waitFor(() => harness.latestState().usageStatus === 'loaded' && harness.latestState().account.loggedIn);
+    assert.deepEqual(probes, [false, true, true, true]);
+    assert.deepEqual(statuses, probes.map((force) => ({ force, ignorePat: true })));
+  } finally {
+    harness.center.dispose();
+    harness.restore();
+  }
+});
+
+test('a missing login result is an error and an account refresh can recover', async () => {
+  const harness = createHarness({ provider: { getCliStatus: (force) => force ? accountFixture : {} } });
+  try {
+    harness.center.open();
+    await waitFor(() => harness.latestState()?.account.statusError);
+    assert.equal(harness.latestState().account.loggedIn, undefined);
+    harness.panel().send({ type: 'refreshAccount' });
+    await waitFor(() => harness.latestState().account.loggedIn === true);
+    assert.equal(harness.latestState().account.statusError, undefined);
+  } finally {
+    harness.center.dispose();
     harness.restore();
   }
 });
