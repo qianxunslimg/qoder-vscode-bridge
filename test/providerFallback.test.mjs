@@ -211,6 +211,7 @@ test('thinking helpers probe the host constructor at runtime', () => {
     }
     vscode.LanguageModelThinkingPart = ThinkingPart;
     assert.equal(supportsLanguageModelThinkingPart(), true);
+    assert.equal(createLanguageModelThinkingPart('legacy', 'block-id').value, 'legacy');
     reportThinkingDelta(progress, {
       type: 'stream_event',
       event: { delta: { type: 'thinking_delta', thinking: 'reported' } },
@@ -385,7 +386,7 @@ test('streams text and thinking through a real CLI session, records credits, and
   const originalThinking = vscode.LanguageModelThinkingPart;
   try {
     class ThinkingPart {
-      constructor(value) { this.value = value; }
+      constructor(value, id, metadata) { Object.assign(this, { value, id, metadata }); }
     }
     vscode.LanguageModelThinkingPart = ThinkingPart;
     const client = fakeClient(fake.cliPath);
@@ -410,6 +411,16 @@ test('streams text and thinking through a real CLI session, records credits, and
 
     const thinking = output.find((part) => part instanceof ThinkingPart);
     assert.equal(thinking?.value, 'fake-thinking');
+    assert.equal(thinking.metadata, undefined);
+    const summaries = logs.filter((line) => line.includes(' thinking_summary '));
+    assert.equal(summaries.length, 1);
+    const summary = JSON.parse(summaries[0].split(' thinking_summary ')[1]);
+    assert.equal(thinking.id, `${summary.sessionId}-thinking-0-0`);
+    assert.deepEqual(summary, {
+      sessionId: summary.sessionId, deltaCount: 1, deltaLength: 13,
+      partCount: 1, textLength: 13, reportedCount: 1, status: 'reported',
+    });
+    assert.equal(logs.join('\n').includes('fake-thinking'), false);
     const text = output.filter((part) => part instanceof vscode.LanguageModelTextPart)
       .map((part) => part.value).join('');
     assert.equal(text, 'visible answer');
@@ -442,6 +453,52 @@ test('streams text and thinking through a real CLI session, records credits, and
   }
 });
 
+test('summarizes missing or throwing thinking APIs without exposing content or losing answers', async () => {
+  const fake = createFakeQoderCli();
+  const original = vscode.LanguageModelThinkingPart;
+  const logs = [];
+  const provider = new QoderModelProvider({ async get() {} }, (line) => logs.push(line), fakeClient(fake.cliPath));
+  try {
+    for (const status of ['unsupported', 'constructor_error', 'report_error', 'reported']) {
+      if (status === 'unsupported') delete vscode.LanguageModelThinkingPart;
+      else vscode.LanguageModelThinkingPart = class {
+        constructor(value, id) {
+          if (status === 'constructor_error') throw new Error(`private constructor: ${value}`);
+          this.value = value;
+          this.id = id;
+        }
+      };
+      logs.length = 0;
+      const fallback = status === 'reported';
+      const answers = [];
+      await provider.provideLanguageModelChatResponse(
+        model, userMessages(fallback ? '[FAKE_ASSISTANT_BLOCKS]' : 'test'), {}, {
+          report(part) {
+            if (part instanceof vscode.LanguageModelTextPart) answers.push(part.value);
+            else if (status === 'report_error') throw new Error(`private report: ${part.value}`);
+            else assert.equal(part.value, 'assistant-hidden-reasoning');
+          },
+        }, activeToken,
+      );
+      assert.equal(answers.join(''), fallback ? 'assistant-fallback-text' : 'fake-text');
+      const summaries = logs.filter((line) => line.includes(' thinking_summary '));
+      assert.equal(summaries.length, 1);
+      const summary = JSON.parse(summaries[0].split(' thinking_summary ')[1]);
+      assert.equal(summary.status, status);
+      assert.equal(summary.deltaCount, fallback ? 0 : 1);
+      assert.equal(summary.deltaLength, fallback ? 0 : 13);
+      assert.equal(summary.textLength, fallback ? 'assistant-hidden-reasoning'.length : 13);
+      assert.equal(summary.reportedCount, fallback ? 1 : 0);
+      assert.doesNotMatch(logs.join('\n'), /private|fake-thinking|assistant-hidden-reasoning/);
+    }
+  } finally {
+    provider.dispose();
+    if (original === undefined) delete vscode.LanguageModelThinkingPart;
+    else vscode.LanguageModelThinkingPart = original;
+    rmFake(fake);
+  }
+});
+
 test('completes a native tool round trip through loopback MCP without built-in tool leaks', async () => {
   const fake = createFakeQoderCli();
   const recordFile = join(fake.dir, 'args.jsonl');
@@ -456,7 +513,8 @@ test('completes a native tool round trip through loopback MCP without built-in t
       },
     };
     const client = fakeClient(fake.cliPath);
-    const provider = new QoderModelProvider({ async get() { return 'fixture-pat'; } }, () => {}, client);
+    const logs = [];
+    const provider = new QoderModelProvider({ async get() { return 'fixture-pat'; } }, (line) => logs.push(line), client);
     let first;
     await withEnv({
       FAKE_QODER_ARGS_FILE: recordFile,
@@ -505,6 +563,11 @@ test('completes a native tool round trip through loopback MCP without built-in t
     assert.equal(finalText, 'TOOL_ACK:HOST_TOOL_PONG');
     assert.equal(second.output.some((part) => part instanceof vscode.LanguageModelToolCallPart), false);
     assert.equal(fake.readRecords(recordFile).length, 1, 'continuation reuses the same CLI session');
+    const summaries = logs.filter((line) => line.includes(' thinking_summary '))
+      .map((line) => JSON.parse(line.split(' thinking_summary ')[1]));
+    assert.deepEqual(summaries.map((s) => s.deltaCount), [1, 0]);
+    assert.equal(summaries[1].status, 'none');
+    assert.equal(summaries[1].textLength, 0);
     assert.equal(provider.sessions.size, 0);
     assert.equal(provider.activeSessions.size, 0);
     assert.equal(provider.getCreditsSnapshot().turnCount, 1);

@@ -97,7 +97,8 @@ const USAGE_TTL_MS = 30 * 1000;
 const MIN_PICKER_CONTEXT_WINDOW = 1_024;
 const MAX_PICKER_CONTEXT_WINDOW = 10_000_000;
 
-type ThinkingPartConstructor = new (value: string) => unknown;
+type ThinkingPartConstructor = new (value: string, id?: string) => vscode.LanguageModelResponsePart;
+type ThinkingReportStatus = 'reported' | 'unsupported' | 'constructor_error' | 'report_error';
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError';
@@ -109,20 +110,27 @@ export function cancellationError(): Error {
   return error;
 }
 
+function thinkingPartConstructor(): ThinkingPartConstructor | undefined {
+  try {
+    return (vscode as unknown as { LanguageModelThinkingPart?: ThinkingPartConstructor }).LanguageModelThinkingPart;
+  } catch {
+    return undefined;
+  }
+}
+
 export function supportsLanguageModelThinkingPart(): boolean {
-  return typeof (vscode as unknown as { LanguageModelThinkingPart?: unknown }).LanguageModelThinkingPart === 'function';
+  return typeof thinkingPartConstructor() === 'function';
 }
 
 export function createLanguageModelThinkingPart(
   value: string,
+  id?: string,
 ): vscode.LanguageModelResponsePart | undefined {
   if (!value) return undefined;
-  const Constructor = (vscode as unknown as {
-    LanguageModelThinkingPart?: ThinkingPartConstructor;
-  }).LanguageModelThinkingPart;
+  const Constructor = thinkingPartConstructor();
   if (typeof Constructor !== 'function') return undefined;
   try {
-    return new Constructor(value) as vscode.LanguageModelResponsePart;
+    return new Constructor(value, id);
   } catch {
     return undefined;
   }
@@ -147,15 +155,17 @@ export function thinkingDelta(message: unknown): string | undefined {
 export function reportThinkingDelta(
   progress: vscode.Progress<vscode.LanguageModelResponsePart>,
   message: unknown,
-): void {
-  const delta = thinkingDelta(message);
-  if (!delta) return;
-  const part = createLanguageModelThinkingPart(delta);
-  if (!part) return;
+  id?: string,
+): ThinkingReportStatus | undefined {
+  const delta = typeof message === 'string' ? message : thinkingDelta(message);
+  if (!delta) return undefined;
+  const part = createLanguageModelThinkingPart(delta, id);
+  if (!part) return supportsLanguageModelThinkingPart() ? 'constructor_error' : 'unsupported';
   try {
     progress.report(part);
+    return 'reported';
   } catch {
-    // Progress reporting must not break the stream.
+    return 'report_error';
   }
 }
 
@@ -810,6 +820,10 @@ export class QoderModelProvider implements vscode.Disposable {
     const { session, token, diagnostics } = params;
     this.activeSessions.add(session);
     const streamed = { text: '' };
+    let thinkingStatus: ThinkingReportStatus | 'none' = 'none';
+    let thinkingLength = 0;
+    let partCount = 0;
+    let reportedCount = 0;
     const sink: CliStreamSink = {
       onTextDelta: (text) => {
         if (!text) return;
@@ -820,12 +834,13 @@ export class QoderModelProvider implements vscode.Disposable {
           // A host progress failure should not corrupt the CLI stream.
         }
       },
-      onThinkingDelta: (text) => {
-        if (!text) return;
-        reportThinkingDelta(params.progress, {
-          type: 'stream_event',
-          event: { delta: { type: 'thinking_delta', thinking: text } },
-        });
+      onThinkingDelta: (text, id) => {
+        const status = reportThinkingDelta(params.progress, text, id);
+        if (!status) return;
+        partCount++;
+        thinkingLength += text.length;
+        if (status === 'reported') reportedCount++;
+        if (thinkingStatus === 'none' || thinkingStatus === 'reported') thinkingStatus = status;
       },
     };
     let cancelled = false;
@@ -885,6 +900,14 @@ export class QoderModelProvider implements vscode.Disposable {
       });
       throw error;
     } finally {
+      diagnostics.event('thinking_summary', {
+        sessionId: session.sessionId,
+        ...session.thinkingStats,
+        partCount,
+        textLength: thinkingLength,
+        reportedCount,
+        status: thinkingStatus,
+      });
       cancellationSub?.dispose();
       if (!keepAlive) {
         this.activeSessions.delete(session);
