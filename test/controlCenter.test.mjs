@@ -324,6 +324,93 @@ test('renders the restored Webview with strict CSP, nonce scripts, and accessibl
   }
 });
 
+function renderWebview(state) {
+  const harness = createHarness();
+  try {
+    const html = harness.center.html();
+    const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+    const app = {};
+    const document = {
+      getElementById: (id) => id === 'app' ? app : null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+    };
+    let onMessage;
+    const window = { addEventListener(type, listener) { if (type === 'message') onMessage = listener; } };
+    new Function('acquireVsCodeApi', 'document', 'window', script)(() => ({ postMessage() {} }), document, window);
+    onMessage({ data: { type: 'state', state } });
+    const body = html.match(/<body>([\s\S]*?)<\/main>/)[1].replace(/<div id="app">[\s\S]*<\/div>/, () => app.innerHTML);
+    const cards = body.match(/<article class="auth-card[^>]*>[\s\S]*?<\/article>/g) ?? [];
+    assert.equal(cards.length, 2);
+    assert.match(cards[0], /<h3>本地 qodercli<\/h3>/);
+    assert.match(cards[1], /<h3>PAT（可选覆盖）<\/h3>/);
+    return { body, local: cards[0], pat: cards[1] };
+  } finally {
+    harness.center.dispose();
+    harness.restore();
+  }
+}
+
+test('highlights local qodercli and shows masked account details without PAT actions on the local card', () => {
+  const { body, local, pat } = renderWebview({
+    patConfigured: false,
+    loadedFromQoder: true,
+    account: { ...accountFixture, cliVersion: '1.1.109', cliPath: '/bin/"cli"', emailMasked: maskEmail(accountFixture.email) },
+  });
+  assert.match(body, /class="dot good"><\/span>当前生效：本地 qodercli · 已验证/);
+  assert.match(local, /class="auth-card active"/);
+  assert.match(local, /class="auth-badge active">当前使用/);
+  assert.match(local, /title="\/bin\/&quot;cli&quot;">1\.1\.109/);
+  assert.match(local, /al\*\*\*@example\.com/);
+  assert.doesNotMatch(local, /alice\.smith|账号类型|认证来源|data-action="setPat"/);
+  assert.doesNotMatch(pat, /auth-card active/);
+  assert.match(pat, /未配置/);
+  assert.match(pat, /data-action="setPat">配置 PAT/);
+  assert.doesNotMatch(body, /data-action="clearPat"/);
+});
+
+test('highlights PAT over a local login and keeps both PAT actions inside its card', () => {
+  const { body, local, pat } = renderWebview({ patConfigured: true, loadedFromQoder: true, account: { loggedIn: true } });
+  assert.match(body, /当前生效：PAT · 已验证/);
+  assert.doesNotMatch(local, /auth-card active|data-action="clearPat"/);
+  assert.match(local, /被 PAT 覆盖/);
+  assert.match(local, /清除 PAT 后自动回退/);
+  assert.match(pat, /class="auth-card active"/);
+  assert.match(pat, /当前使用 · 覆盖本地/);
+  assert.match(pat, /SecretStorage/);
+  assert.match(pat, /data-action="setPat">更换 PAT/);
+  assert.match(pat, /data-action="clearPat">清除 PAT/);
+});
+
+test('offers terminal login without highlighting either card when signed out', () => {
+  const { body, local } = renderWebview({ patConfigured: false, account: { loggedIn: false } });
+  assert.doesNotMatch(body, /auth-card active|dot good|data-action="clearPat"/);
+  assert.match(local, /class="auth-badge warn">未登录/);
+  assert.match(local, /qodercli login/);
+});
+
+test('escapes CLI errors inside the local card instead of suggesting login', () => {
+  const { body, local } = renderWebview({ account: { probeError: '<probe>', statusError: '<status>' } });
+  assert.match(body, /状态读取失败/);
+  assert.match(local, /class="auth-badge warn">探测失败/);
+  assert.match(local, /&lt;probe&gt;/);
+  assert.match(local, /&lt;status&gt;/);
+  assert.doesNotMatch(body, /<probe>|<status>|qodercli login/);
+});
+
+test('places the only settings action in the collapsed summary after the model catalog', () => {
+  const { body } = renderWebview({ config: { nativeToolLoop: false } });
+  const header = body.match(/<header>[\s\S]*?<\/header>/)[0];
+  assert.match(header, /本地 qodercli 桥接 · 原生 Copilot Chat 体验/);
+  assert.match(header, /data-action="openRepository"/);
+  assert.doesNotMatch(header, /高级设置|openSettings/);
+  assert.equal(body.match(/data-action="openSettings"/g)?.length, 1);
+  const headings = [...body.matchAll(/(?:<h2>|<span class="settings-summary-title">)([^<]+)/g)];
+  assert.deepEqual(headings.map((match) => match[1]), ['账号与认证', '用量', '模型目录', '高级设置（排障 / 超时）']);
+  assert.match(body, /<\/section><div class="notice warn">工具调用已关闭[^<]*<\/div><section [^>]*><div [^>]*><h2>用量/);
+  assert.match(body, /<details [^>]*id="globalSettings"><summary [^>]*>.*?data-action="openSettings">在设置中打开<\/button><\/summary>/s);
+});
+
 test('opens immediately, reveals the existing panel, masks email, and refreshes state', async () => {
   const harness = createHarness();
   try {

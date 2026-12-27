@@ -974,16 +974,24 @@ export class QoderControlCenter implements vscode.Disposable {
     select { min-width: 145px; }
     input[type=number] { width: 110px; }
     input[type=search] { width: 220px; }
-    .status { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); }
+    .status { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); display: inline-block; }
     .dot.good { background: var(--good); }
     .section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
     .section { padding: 12px 14px; margin-bottom: 12px; }
     .section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
-    .account { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-    .account-title { display: inline-flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-    .account-details { display: flex; flex-wrap: wrap; gap: 5px 16px; width: 100%; color: var(--muted); font-size: 11px; }
-    .account-details strong { color: var(--text); font-weight: 600; }
+    .auth-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .auth-card { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
+    .auth-card.active { border-color: var(--good); }
+    .auth-title { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+    .auth-title h3, .auth-card p, .auth-card .catalog-state { margin: 0; }
+    .auth-badge { padding: 2px 7px; border-radius: 999px; font-size: 10px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+    .auth-badge.active { border-color: var(--good); color: var(--good); }
+    .auth-badge.warn { border-color: var(--warn); color: var(--warn); }
+    .auth-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 14px; margin: 0; font-size: 11px; }
+    .auth-meta dt { color: var(--muted); }
+    .auth-meta dd { margin: 0; }
+    .auth-actions { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); display: flex; gap: 8px; flex-wrap: wrap; }
     .model-count { color: var(--muted); font-size: 11px; font-weight: 400; margin-left: 6px; }
     .models { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; align-items: start; }
     .model { align-self: start; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); transition: border-color .16s ease; }
@@ -992,7 +1000,6 @@ export class QoderControlCenter implements vscode.Disposable {
     .model-heading { display: flex; align-items: baseline; gap: 9px; min-width: 0; flex-wrap: wrap; }
     .model-name { font-size: 16px; line-height: 1.2; font-weight: 650; letter-spacing: -0.01em; }
     .model-id { color: var(--muted); font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
-    .model-status { flex: 0 0 auto; padding: 3px 7px; border: 1px solid var(--good); border-radius: 6px; color: var(--text); font-size: 10px; white-space: nowrap; }
     .model-meta { display: flex; flex-wrap: wrap; gap: 5px 14px; margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
     .model-meta span { white-space: nowrap; }
     .model-meta strong { color: var(--text); font-weight: 600; }
@@ -1047,8 +1054,8 @@ export class QoderControlCenter implements vscode.Disposable {
     .repo-link:hover { color: var(--text); border: 0; }
     .usage-empty { color: var(--muted); }
     @media (max-width: 900px) { body { padding: 14px; } .usage-topline { align-items: flex-start; flex-direction: column; gap: 5px; } .usage-stats, .usage-meta { justify-content: flex-start; } }
-    @media (max-width: 760px) { .models { grid-template-columns: 1fr; } }
-    @media (max-width: 620px) { header { align-items: stretch; flex-direction: column; } .section-head { flex-wrap: wrap; } .models { grid-template-columns: 1fr; } .actions { justify-content: flex-start; } }
+    @media (max-width: 760px) { .models, .auth-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 620px) { header { align-items: flex-start; flex-direction: column; gap: 4px; } .section-head { flex-wrap: wrap; } .actions { justify-content: flex-start; } }
   </style>
 </head>
 <body>
@@ -1056,11 +1063,9 @@ export class QoderControlCenter implements vscode.Disposable {
     <header>
       <div>
         <h1>Qoder 设置</h1>
-        <button class="repo-link" data-action="openRepository">GitHub 仓库 ↗</button>
+        <div class="subtitle">本地 qodercli 桥接 · 原生 Copilot Chat 体验</div>
       </div>
-      <div class="actions">
-        <button data-action="openSettings">高级设置</button>
-      </div>
+      <button class="repo-link" data-action="openRepository">GitHub 仓库 ↗</button>
     </header>
     <div id="feedback" role="status" aria-live="polite" hidden></div>
     <div id="app"><div class="empty">正在读取 Qoder 状态…</div></div>
@@ -1149,7 +1154,7 @@ export class QoderControlCenter implements vscode.Disposable {
       const resetButton = '<button class="model-reset" data-action="resetModel" data-model-id="' + escapeHtml(model.id) + '"' + (model.override ? '' : ' disabled') + '>重置</button>';
       return '<article class="model">' +
         '<div class="model-title"><div class="model-heading"><div class="model-name">' + escapeHtml(model.name) + '</div><div class="model-id">' + escapeHtml(model.id) + '</div></div>' +
-        (model.isDefault ? '<span class="model-status">服务端默认</span>' : '') + '</div>' +
+        '</div>' +
         '<div class="model-meta">' + facts.join('') + '</div>' +
         '<div class="model-controls' + (effortControl ? '' : ' single') + '">' + contextControl + effortControl + '</div>' +
         '<div class="model-footer"><span>计费 ' + escapeHtml(factorLabel(model)) + '</span><span class="model-footer-actions"><span>' + escapeHtml(overrideLabel) + '</span>' + resetButton + '</span></div>' +
@@ -1210,11 +1215,53 @@ export class QoderControlCenter implements vscode.Disposable {
         '<div class="usage-progress" role="progressbar" aria-label="Qoder 用量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percentNow + '"><span style="width:' + percentNow + '%"></span></div>' +
         '<div class="usage-meta"><span>方案 <strong>' + escapeHtml(usage.plan) + '</strong></span>' + expiry + secondary + '</div></div>' + sessionCreditsMarkup(state);
     };
+    function authMarkup(state) {
+      const account = state.account || {};
+      const loggedIn = account.loggedIn === true;
+      const activeAuth = state.patConfigured ? 'pat' : (loggedIn ? 'qodercli' : 'none');
+      const localActive = activeAuth === 'qodercli';
+      const patActive = activeAuth === 'pat';
+      const cliFailed = account.probeError || account.statusError;
+      const loading = state.catalogStatus === 'loading';
+      const verified = activeAuth !== 'none' && state.loadedFromQoder && !loading && state.catalogStatus !== 'error';
+      const connectionLabel = loading ? '正在验证…'
+        : activeAuth === 'none' ? (cliFailed ? '状态读取失败' : '未登录')
+          : state.catalogStatus === 'error' ? '连接失败'
+            : '当前生效：' + (patActive ? 'PAT' : '本地 qodercli') + (verified ? ' · 已验证' : '');
+      const localBadge = cliFailed || !loggedIn
+        ? '<span class="auth-badge warn">' + (cliFailed ? '探测失败' : '未登录') + '</span>'
+        : localActive ? '<span class="auth-badge active">当前使用</span>' : '<span class="auth-badge">被 PAT 覆盖</span>';
+      const loginStatus = loggedIn ? '已登录' : (cliFailed ? '未知' : '未登录');
+      const pathTitle = account.cliPath ? ' title="' + escapeHtml(account.cliPath) + '"' : '';
+      const localCard = '<article class="auth-card' + (localActive ? ' active' : '') + '" aria-label="方式一 · 本地 qodercli">' +
+        '<div class="auth-title"><h3>本地 qodercli</h3>' + localBadge + '</div>' +
+        '<p class="muted">' + (patActive ? '已检测到 PAT，当前优先使用 PAT；清除 PAT 后自动回退到此方式。' : '直接复用本机终端 qodercli 登录态，默认推荐，无需配置 PAT。') + '</p>' +
+        '<dl class="auth-meta">' +
+          (account.cliVersion || account.cliPath ? '<dt>CLI 版本</dt><dd' + pathTitle + '>' + escapeHtml(account.cliVersion || '未知') + '</dd>' : '') +
+          '<dt>登录状态</dt><dd>' + escapeHtml(loginStatus) + '</dd>' +
+          (account.loginMethod ? '<dt>登录方式</dt><dd>' + escapeHtml(account.loginMethod) + '</dd>' : '') +
+          (account.userType ? '<dt>用户类型</dt><dd>' + escapeHtml(account.userType) + '</dd>' : '') +
+          (account.emailMasked ? '<dt>邮箱</dt><dd>' + escapeHtml(account.emailMasked) + '</dd>' : '') +
+        '</dl>' +
+        (!loggedIn && !cliFailed ? '<p>终端运行 <code>qodercli login</code> 登录即可使用。</p>' : '') +
+        (account.probeError ? '<div class="catalog-state warn" role="status">qodercli 探测失败：' + escapeHtml(account.probeError) + '</div>' : '') +
+        (account.statusError ? '<div class="catalog-state warn" role="status">qodercli status 调用失败：' + escapeHtml(account.statusError) + '</div>' : '') +
+        (patActive ? '<p class="muted">当前身份信息可能来自 PAT 覆盖下的 qodercli status。</p>' : '') +
+        '</article>';
+      const patCard = '<article class="auth-card' + (patActive ? ' active' : '') + '" aria-label="方式二 · Personal Access Token">' +
+        '<div class="auth-title"><h3>PAT（可选覆盖）</h3>' +
+          (patActive ? '<span class="auth-badge active">当前使用 · 覆盖本地</span>' : '<span class="auth-badge">未配置</span>') + '</div>' +
+        '<p class="muted">' + (patActive ? '已保存在 VS Code SecretStorage（不回显明文）；清除后自动回退到本地 qodercli 登录。' : '配置后优先于本地 qodercli 登录；适用于 SSH / WSL / 无浏览器环境。') + '</p>' +
+        '<div class="auth-actions"><button class="primary" data-action="setPat">' + (patActive ? '更换 PAT' : '配置 PAT') + '</button>' +
+          (patActive ? '<button class="danger" data-action="clearPat">清除 PAT</button>' : '') + '</div>' +
+        '</article>';
+      return '<section class="section account"><div class="section-head"><h2>账号与认证</h2>' +
+        '<span class="status"><span class="dot' + (verified ? ' good' : '') + '"></span>' + escapeHtml(connectionLabel) + '</span></div>' +
+        '<div class="auth-grid">' + localCard + patCard + '</div></section>';
+    }
     function render(state) {
       currentState = state;
       const config = state.config || {};
-      const account = state.account || {};
-      const loggedIn = account.loggedIn === true;
       const usageLoading = state.usageStatus === 'loading';
       const usageButtonLabel = usageLoading ? '读取中…' : (state.usageStatus === 'error' ? '重试' : '刷新');
       const usageHasQuota = Boolean(state.usage && state.usage.primary);
@@ -1233,40 +1280,19 @@ export class QoderControlCenter implements vscode.Disposable {
         return !query || haystack.includes(query.toLowerCase());
       });
       const totalModels = allModels.length;
-      const hasAuth = state.patConfigured || loggedIn;
-      const verified = hasAuth && state.loadedFromQoder && state.catalogStatus !== 'error';
-      const connectionLabel = state.catalogStatus === 'loading' ? '验证中…'
-        : !hasAuth ? (account.statusError ? '状态读取失败' : '未登录')
-          : verified ? '已验证'
-            : state.catalogStatus === 'error' ? '连接失败'
-              : state.patConfigured && !loggedIn ? 'PAT 已配置' : '本地已登录';
-      const accountFacts = [
-        account.cliVersion
-          ? '<span>qodercli <strong>' + escapeHtml(account.cliVersion) + '</strong>' + (account.cliPath ? ' <span class="muted">' + escapeHtml(account.cliPath) + '</span>' : '') + '</span>'
-          : account.probeError ? '<span>qodercli <strong>探测失败</strong></span>' : '',
-        '<span>本地登录 <strong>' + (loggedIn ? '已登录' : '未登录') + '</strong></span>',
-        account.authSource ? '<span>认证来源 <strong>' + escapeHtml(account.authSource) + '</strong></span>' : '',
-        account.accountType ? '<span>账号类型 <strong>' + escapeHtml(account.accountType) + '</strong></span>' : '',
-        account.loginMethod ? '<span>登录方式 <strong>' + escapeHtml(account.loginMethod) + '</strong></span>' : '',
-        account.userType ? '<span>用户类型 <strong>' + escapeHtml(account.userType) + '</strong></span>' : '',
-        account.emailMasked ? '<span>邮箱 <strong>' + escapeHtml(account.emailMasked) + '</strong></span>' : '',
-        '<span>PAT <strong>' + (state.patConfigured ? '已配置' : '未配置') + '</strong></span>',
-      ].filter(Boolean);
-      const accountWarnings = [
-        account.probeError ? '<div class="catalog-state warn" role="status">qodercli 探测失败：' + escapeHtml(account.probeError) + '</div>' : '',
-        account.statusError ? '<div class="catalog-state warn" role="status">qodercli status 调用失败：' + escapeHtml(account.statusError) + '</div>' : '',
-      ].filter(Boolean).join('');
       const active = document.activeElement;
       const focusedSearch = active?.dataset?.search === 'models';
       const selection = focusedSearch ? [active.selectionStart, active.selectionEnd] : undefined;
       const existingSettings = document.getElementById('globalSettings');
       if (existingSettings) settingsOpen = existingSettings.open;
       document.getElementById('app').innerHTML =
-        '<section class="section account"><div class="account-title"><h2>账号</h2><span class="status"><span class="dot ' + (verified ? 'good' : '') + '"></span>' + escapeHtml(connectionLabel) + '</span></div>' +
-          '<div class="actions"><button data-action="setPat">' + (state.patConfigured ? '更换 PAT' : '配置 PAT') + '</button>' + (state.patConfigured ? '<button class="danger" data-action="clearPat">清除 PAT</button>' : '') + '</div>' +
-          '<div class="account-details">' + accountFacts.join('') + '</div>' + accountWarnings + '</section>' +
+        authMarkup(state) +
         (config.nativeToolLoop === false ? '<div class="notice warn">工具调用已关闭，可在全局设置或高级设置中启用。</div>' : '') +
         '<section class="section"><div class="section-head"><h2>用量</h2><div class="usage-actions">' + usageStateLabel + '<button class="usage-refresh" data-action="refreshUsage"' + (usageLoading ? ' disabled' : '') + '>' + escapeHtml(usageButtonLabel) + '</button></div></div>' + usageMarkup(state) + '</section>' +
+        '<section class="section"><div class="section-head"><h2>模型目录<span class="model-count">' + escapeHtml(String(totalModels)) + ' 个</span></h2><div class="actions"><button data-action="refreshModels">刷新</button><input type="search" aria-label="搜索模型名称或 ID" placeholder="搜索名称或 ID" value="' + escapeHtml(query) + '" data-search="models" /></div></div>' +
+          (state.catalogStatus === 'loading' ? '<div class="catalog-state" role="status"><span class="spinner"></span> 正在读取模型目录…</div>' : state.catalogMessage ? '<div role="status" class="catalog-state' + (state.catalogStatus === 'error' ? ' warn' : '') + '">' + escapeHtml(state.catalogMessage) + '</div>' : '') +
+          (models.length ? '<div class="models">' + models.map(renderModel).join('') + '</div>' : '<div class="empty">没有匹配的模型。</div>') +
+        '</section>' +
         '<details class="section settings-panel" id="globalSettings"' + (settingsOpen ? ' open' : '') + '>' +
           '<summary class="settings-summary"><span class="settings-chevron" aria-hidden="true">▸</span><span class="settings-summary-title">高级设置（排障 / 超时）</span><span class="muted settings-summary-subtitle">点击展开 · qoderBridge.*</span><button type="button" data-action="openSettings">在设置中打开</button></summary>' +
           '<div class="settings-body"><div class="settings-grid">' +
@@ -1278,11 +1304,7 @@ export class QoderControlCenter implements vscode.Disposable {
             settingNumber('maxNativeTools', '最大原生工具数', config.maxNativeTools, 8, 128) +
             settingNumber('maxInlineReferenceChars', '内联引用最大字符数', config.maxInlineReferenceChars, 0, 100000) +
           '</div></div>' +
-        '</details>' +
-        '<section class="section"><div class="section-head"><h2>模型目录<span class="model-count">' + escapeHtml(String(totalModels)) + ' 个</span></h2><div class="actions"><button data-action="refreshModels">刷新</button><input type="search" aria-label="搜索模型名称或 ID" placeholder="搜索名称或 ID" value="' + escapeHtml(query) + '" data-search="models" /></div></div>' +
-          (state.catalogStatus === 'loading' ? '<div class="catalog-state" role="status"><span class="spinner"></span> 正在读取模型目录…</div>' : state.catalogMessage ? '<div role="status" class="catalog-state' + (state.catalogStatus === 'error' ? ' warn' : '') + '">' + escapeHtml(state.catalogMessage) + '</div>' : '') +
-          (models.length ? '<div class="models">' + models.map(renderModel).join('') + '</div>' : '<div class="empty">没有匹配的模型。</div>') +
-        '</section>';
+        '</details>';
       catalogButtons(state.catalogStatus === 'loading');
       const settingsDetails = document.getElementById('globalSettings');
       if (settingsDetails) {
