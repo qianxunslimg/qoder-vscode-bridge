@@ -45,10 +45,10 @@ function usageSourceLabel(usage: UsageSnapshot): string {
   return '配额';
 }
 
-function bucketTooltipLines(label: string, bucket: UsageBucketSnapshot): string[] {
+function bucketTooltipLines(label: string, bucket: UsageBucketSnapshot, remainingOverride?: number): string[] {
   const used = formatQuotaValue(bucket.used, bucket.unit);
   const total = formatQuotaValue(bucket.total, bucket.unit);
-  const remaining = formatQuotaValue(bucket.remaining, bucket.unit);
+  const remaining = formatQuotaValue(remainingOverride ?? bucket.remaining, bucket.unit);
   const percent = typeof bucket.percentage === 'number' && Number.isFinite(bucket.percentage)
     ? `${Math.round(bucket.percentage * 100) / 100}%`
     : '未提供';
@@ -135,8 +135,18 @@ export class QoderUsageStatusBar implements vscode.Disposable {
     hasCredits: boolean,
   ): void {
     const unit = primary.unit || 'credits';
+    const hasTotal = typeof primary.total === 'number' && Number.isFinite(primary.total) && primary.total > 0;
+    const hasUsed = typeof primary.used === 'number' && Number.isFinite(primary.used);
+    let remaining: number | undefined;
     if (typeof primary.remaining === 'number' && Number.isFinite(primary.remaining)) {
-      this.item.text = `Qoder ${formatCredits(primary.remaining)} ${unit}`;
+      remaining = primary.remaining;
+    } else if (hasUsed && hasTotal) {
+      remaining = Math.max(0, (primary.total as number) - (primary.used as number));
+    }
+    if (remaining !== undefined && hasTotal) {
+      this.item.text = `Qoder ${formatCredits(remaining)} / ${formatCredits(primary.total as number)}`;
+    } else if (remaining !== undefined) {
+      this.item.text = `Qoder ${formatCredits(remaining)} ${unit}`;
     } else if (typeof primary.percentage === 'number' && Number.isFinite(primary.percentage)) {
       this.item.text = `Qoder ${Math.round(primary.percentage)}% 已用`;
     } else {
@@ -145,7 +155,7 @@ export class QoderUsageStatusBar implements vscode.Disposable {
     const tooltip = [
       `Qoder 配额（${usageSourceLabel(usage)}）`,
       '',
-      ...bucketTooltipLines(usageSourceLabel(usage), primary),
+      ...bucketTooltipLines(usageSourceLabel(usage), primary, remaining),
       ...(usage.organization && usage.organization !== primary
         ? bucketTooltipLines('组织资源包', usage.organization)
         : []),

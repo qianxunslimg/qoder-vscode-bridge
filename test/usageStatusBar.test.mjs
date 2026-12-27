@@ -171,7 +171,7 @@ test('shows live organization quota with remaining credits and honest tooltip', 
     f.bar.start();
     assert.equal(f.usageRefreshes, 1);
     f.setUsage(liveUsage);
-    assert.equal(f.item.text, 'Qoder 8,498 credits');
+    assert.equal(f.item.text, 'Qoder 8,498 / 10,000');
     assert.equal(f.item.command, 'qoderBridge.openControlCenter');
     assert.match(f.item.tooltip, /Qoder 配额（组织资源包）/);
     assert.match(f.item.tooltip, /已用 1,502 credits \/ 总量 10,000 credits（15\.02%），剩余 8,498 credits/);
@@ -188,6 +188,28 @@ test('renders percentage and neutral quota fallbacks when remaining credits are 
   const f = fixture();
   try {
     f.bar.start();
+    f.setUsage({
+      plan: 'enterprise',
+      source: 'none',
+      primary: { remaining: 2500, unit: 'credits' },
+    });
+    assert.equal(f.item.text, 'Qoder 2,500 credits');
+
+    f.setUsage({
+      plan: 'enterprise',
+      source: 'none',
+      primary: { used: 1502, total: 20000, unit: 'credits' },
+    });
+    assert.equal(f.item.text, 'Qoder 18,498 / 20,000');
+    assert.match(f.item.tooltip, /已用 1,502 credits \/ 总量 20,000 credits（未提供），剩余 18,498 credits/);
+
+    f.setUsage({
+      plan: 'enterprise',
+      source: 'none',
+      primary: { used: 25000, total: 20000, unit: 'credits' },
+    });
+    assert.equal(f.item.text, 'Qoder 0 / 20,000');
+
     f.setUsage({
       plan: 'enterprise',
       source: 'none',
@@ -220,7 +242,7 @@ test('refreshUsage failures fall back to local session credits and usage events 
     assert.equal(f.usageRefreshes, 2);
     f.setUsage(liveUsage, false);
     f.bar.refresh();
-    assert.equal(f.item.text, 'Qoder 8,498 credits');
+    assert.equal(f.item.text, 'Qoder 8,498 / 10,000');
     f.setUsage(undefined);
     assert.equal(f.item.text, 'Qoder 3 credits');
   } finally {
