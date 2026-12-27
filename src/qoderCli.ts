@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -298,6 +298,30 @@ function runCliCommand(
   });
 }
 
+async function probePartialMessages(cliPath: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<boolean> {
+  const flag = '--include-partial-messages';
+  const unknownOption = /(?:unknown|unrecognized|unsupported) (?:option|flag|argument)/i;
+  try {
+    const accepted = await new Promise<boolean>((resolve) => {
+      execFile(cliPath, [flag, '--help'], {
+        env,
+        timeout: Math.max(1000, Math.min(timeoutMs, 4000)),
+        killSignal: 'SIGKILL',
+        windowsHide: true,
+        shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(cliPath),
+      }, (error, _stdout, stderr) => resolve(!error && !unknownOption.test(stderr))).stdin?.end();
+    });
+    if (!accepted) return false;
+
+    // 1.1.109 skips option validation with --help; the first rejected flag must be the sentinel.
+    const sentinel = '--bridge-probe-end';
+    const result = await runCliCommand(cliPath, [flag, sentinel], env, Math.min(timeoutMs, 1500));
+    return result.exitCode !== 0 && unknownOption.test(result.stderr)
+      && result.stderr.includes(sentinel) && !result.stderr.includes(flag);
+  } catch {
+    return false;
+  }
+}
 
 function sanitizeCliDetail(text: string): string {
   const line = firstOutputLine(text)
@@ -544,6 +568,12 @@ export class QoderCliClient {
       }
     } catch {
       capabilities = DEFAULT_CLI_CAPABILITIES;
+    }
+    if (!helpAvailable || !capabilities.includePartialMessages) {
+      capabilities = {
+        ...capabilities,
+        includePartialMessages: await probePartialMessages(cliPath, this.env(), this.timeoutMs),
+      };
     }
     const value: CliProbeInfo = { cliPath, version, capabilities, helpAvailable };
     this.probeCache = { key: cliPath, value, expiresAt: now + PROBE_TTL_MS };

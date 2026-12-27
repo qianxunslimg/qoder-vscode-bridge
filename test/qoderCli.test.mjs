@@ -113,7 +113,7 @@ test('probes version and capabilities, caches them, and supports forced refresh'
     assert.equal(probe.version, '1.1.109');
     assert.equal(probe.helpAvailable, true);
     assert.deepEqual(probe.capabilities, DEFAULT_CLI_CAPABILITIES);
-    assert.equal(fake.readRecords(recordFile).length, 2);
+    assert.deepEqual(fake.readRecords(recordFile).map((r) => r.args), [['--version'], ['--help']]);
 
     await client.probe();
     assert.equal(fake.readRecords(recordFile).length, 2);
@@ -128,6 +128,35 @@ test('probes version and capabilities, caches them, and supports forced refresh'
     rmSync(fake.dir, { recursive: true, force: true });
   }
 });
+
+for (const [scenario, overrides, supported] of [
+  ['accepted', {}, true],
+  ['rejected with nonzero exit', { FAKE_QODER_PARTIAL_EXIT: '2' }, false],
+  ['unknown option despite exit zero', { FAKE_QODER_PARTIAL_STDERR: "error: unknown option '--include-partial-messages'" }, false],
+  ['ignored by help but rejected by parser', { FAKE_QODER_REJECT_PARTIAL: '1' }, false],
+]) {
+  test(`probes and caches hidden --include-partial-messages: ${scenario}`, async (t) => {
+    const fake = createFakeQoderCli();
+    t.after(() => rmSync(fake.dir, { recursive: true, force: true }));
+    const recordFile = join(fake.dir, 'args.jsonl');
+    const client = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => ({
+        ...process.env,
+        FAKE_QODER_ARGS_FILE: recordFile,
+        FAKE_QODER_HELP: 'Usage: qodercli --input-format --output-format',
+        ...overrides,
+      }),
+    });
+    const probe = await client.probe();
+    assert.equal(probe.capabilities.includePartialMessages, supported);
+    assert.equal(probe.capabilities.tools, false);
+    const calls = fake.readRecords(recordFile).map((r) => r.args);
+    assert.deepEqual(calls[2], ['--include-partial-messages', '--help']);
+    assert.equal(await client.probe(), probe);
+    assert.equal(fake.readRecords(recordFile).length, calls.length);
+  });
+}
 
 test('reads and caches status and model lists keyed by auth identity', async () => {
   const fake = createFakeQoderCli();

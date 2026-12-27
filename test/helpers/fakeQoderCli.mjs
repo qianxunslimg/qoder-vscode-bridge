@@ -242,8 +242,18 @@ if (args.includes('--version')) {
   process.stdout.write((env.FAKE_QODER_VERSION || '1.1.109') + '\n');
   process.exit(0);
 }
+if (args.includes('--bridge-probe-end')) {
+  appendRecord({ args, cwd: process.cwd() });
+  const unknown = env.FAKE_QODER_REJECT_PARTIAL === '1' ? args[0] : '--bridge-probe-end';
+  process.stderr.write("error: unknown option '" + unknown + "'\n");
+  process.exit(1);
+}
 if (args.includes('--help')) {
   appendRecord({ args, cwd: process.cwd() });
+  if (args.includes('--include-partial-messages')) {
+    if (env.FAKE_QODER_PARTIAL_STDERR) process.stderr.write(env.FAKE_QODER_PARTIAL_STDERR);
+    if (env.FAKE_QODER_PARTIAL_EXIT) process.exit(Number(env.FAKE_QODER_PARTIAL_EXIT));
+  }
   process.stdout.write(env.FAKE_QODER_HELP || helpText);
   process.exit(0);
 }
