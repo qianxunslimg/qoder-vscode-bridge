@@ -340,85 +340,99 @@ function renderWebview(state) {
     new Function('acquireVsCodeApi', 'document', 'window', script)(() => ({ postMessage() {} }), document, window);
     onMessage({ data: { type: 'state', state } });
     const body = html.match(/<body>([\s\S]*?)<\/main>/)[1].replace(/<div id="app">[\s\S]*<\/div>/, () => app.innerHTML);
-    const cards = body.match(/<article class="auth-card[^>]*>[\s\S]*?<\/article>/g) ?? [];
-    assert.equal(cards.length, 2);
-    assert.match(cards[0], /<h3>本地 qodercli<\/h3>/);
-    assert.match(cards[1], /<h3>PAT（可选覆盖）<\/h3>/);
-    return { body, local: cards[0], pat: cards[1] };
+    const list = body.match(/<div class="auth-list">([\s\S]*?)<\/div><\/section>/)[1];
+    const rows = list.match(/<article class="auth-row[^>]*>[\s\S]*?<\/article>/g) ?? [];
+    assert.equal(rows.length, 2);
+    const [local, pat] = rows;
+    assert.match(local, /aria-label="方式一 · 本地 qodercli".*<h3>本地 qodercli<\/h3>/);
+    assert.match(pat, /aria-label="方式二 · Personal Access Token".*<h3>PAT 令牌<\/h3>/);
+    assert.doesNotMatch(list, /auth-card|auth-grid|<p\b|<dl\b|登录状态/);
+    assert.doesNotMatch(local, /auth-row-actions|data-action=/);
+    assert.match(pat, /class="auth-row-actions"/);
+    return { body, local, pat };
   } finally {
     harness.center.dispose();
     harness.restore();
   }
 }
 
-test('highlights local qodercli and shows masked account details without PAT actions on the local card', () => {
+test('highlights local qodercli and shows masked account details on one line', () => {
   const { body, local, pat } = renderWebview({
     patConfigured: false,
     loadedFromQoder: true,
     account: { ...accountFixture, cliVersion: '1.1.109', cliPath: '/bin/"cli"', emailMasked: maskEmail(accountFixture.email) },
   });
   assert.match(body, /class="dot good"><\/span>当前生效：本地 qodercli · 已验证/);
-  assert.match(local, /class="auth-card active"/);
+  assert.match(local, /class="auth-row active".*class="auth-dot good"/);
   assert.match(local, /class="auth-badge active">当前使用/);
-  assert.match(local, /title="\/bin\/&quot;cli&quot;">1\.1\.109/);
-  assert.match(local, /al\*\*\*@example\.com/);
-  assert.doesNotMatch(local, /alice\.smith|账号类型|认证来源|data-action="setPat"/);
-  assert.doesNotMatch(pat, /auth-card active/);
-  assert.match(pat, /未配置/);
-  assert.match(pat, /data-action="setPat">配置 PAT/);
+  assert.match(local, /class="auth-row-sub"><span title="\/bin\/&quot;cli&quot;">1\.1\.109<\/span> · browser · enterprise · al\*\*\*@example\.com<\/div>/);
+  assert.doesNotMatch(local, /alice\.smith|账号类型|认证来源|已登录/);
+  assert.match(pat, /class="auth-row".*class="auth-dot"/);
+  assert.match(pat, /class="auth-badge">未配置/);
+  assert.match(pat, /可选覆盖，优先于本地登录（适用于 SSH \/ 无浏览器环境）/);
+  assert.match(pat, /class="primary" data-action="setPat">配置 PAT/);
   assert.doesNotMatch(body, /data-action="clearPat"/);
 });
 
-test('highlights PAT over a local login and keeps both PAT actions inside its card', () => {
-  const { body, local, pat } = renderWebview({ patConfigured: true, loadedFromQoder: true, account: { loggedIn: true } });
+test('highlights PAT over local login and omits missing local details', () => {
+  const { body, local, pat } = renderWebview({
+    patConfigured: true, loadedFromQoder: true,
+    account: { loggedIn: true, cliPath: '/bin/cli', loginMethod: '<browser>', emailMasked: 'a***@example.com' },
+  });
   assert.match(body, /当前生效：PAT · 已验证/);
-  assert.doesNotMatch(local, /auth-card active|data-action="clearPat"/);
-  assert.match(local, /被 PAT 覆盖/);
-  assert.match(local, /清除 PAT 后自动回退/);
-  assert.match(pat, /class="auth-card active"/);
-  assert.match(pat, /当前使用 · 覆盖本地/);
-  assert.match(pat, /SecretStorage/);
-  assert.match(pat, /data-action="setPat">更换 PAT/);
-  assert.match(pat, /data-action="clearPat">清除 PAT/);
+  assert.match(local, /class="auth-row".*class="auth-dot"/);
+  assert.match(local, /class="auth-badge">被 PAT 覆盖/);
+  assert.match(local, /class="auth-row-sub">&lt;browser&gt; · a\*\*\*@example\.com<\/div>/);
+  assert.doesNotMatch(local, /已登录|已检测到 PAT|当前身份信息|清除 PAT/);
+  assert.match(pat, /class="auth-row active".*class="auth-dot good"/);
+  assert.match(pat, /class="auth-badge active">当前使用 · 覆盖本地/);
+  assert.match(pat, /已存 SecretStorage · 清除后自动回退本地登录/);
+  assert.match(pat, /<button data-action="setPat">更换 PAT/);
+  assert.match(pat, /class="danger" data-action="clearPat">清除 PAT/);
 });
 
 test('shows neutral detection rather than a login prompt until local status is known', () => {
   for (const patConfigured of [false, true]) {
     const { body, local } = renderWebview({ patConfigured, account: { loggedIn: undefined } });
-    assert.match(body, /账号与认证<\/h2>.*data-action="refreshAccount">刷新<\/button>.*auth-grid/);
+    assert.match(body, /账号与认证<\/h2>.*data-action="refreshAccount">刷新<\/button>.*auth-list/);
+    assert.match(local, /class="auth-dot"/);
     assert.match(local, /class="auth-badge">检测中…/);
-    assert.match(local, /登录状态<\/dt><dd>检测中…/);
+    assert.match(local, /class="auth-row-sub">正在检查本机 qodercli 登录态…/);
     assert.doesNotMatch(body, /未登录|qodercli login|auth-badge warn/);
   }
 });
 
-test('uses shrinkable grids and wrapping headers across narrow pane widths', () => {
+test('uses shrinkable rows and wraps PAT actions below the text in narrow panes', () => {
   const html = new QoderControlCenter().html();
   assert.ok(html.includes('repeat(auto-fit, minmax(min(100%, 360px), 1fr))'));
   assert.match(html, /@media \(max-width: 840px\) \{ \.models \{ grid-template-columns: minmax\(0, 1fr\)/);
-  assert.match(html, /@media \(max-width: 720px\) \{ \.auth-grid \{ grid-template-columns: minmax\(0, 1fr\)/);
-  for (const selector of ['.shell', '.section', '.auth-card', '.auth-meta dd', '.model', '.model-heading']) {
+  assert.match(html, /\.auth-row \+ \.auth-row \{ border-top: 1px solid var\(--line\)/);
+  assert.match(html, /@media \(max-width: 560px\) \{\s*\.auth-row \{ flex-wrap: wrap;[^}]*\}\s*\.auth-row-actions \{[^}]*margin-left: 18px/);
+  for (const selector of ['.shell', '.section', '.auth-row', '.auth-row-main', '.model', '.model-heading']) {
     assert.ok(html.split(`${selector} {`)[1].split('}')[0].includes('min-width: 0'), selector);
   }
-  for (const selector of ['header', '.section-head', '.auth-title', '.status', '.auth-actions']) {
+  for (const selector of ['header', '.section-head', '.auth-row-head', '.status', '.auth-row-actions']) {
     assert.ok(html.split(`${selector} {`)[1].split('}')[0].includes('flex-wrap: wrap'), selector);
   }
 });
 
-test('offers terminal login without highlighting either card when signed out', () => {
+test('offers terminal login without highlighting either row when signed out', () => {
   const { body, local } = renderWebview({ patConfigured: false, account: { loggedIn: false } });
-  assert.doesNotMatch(body, /auth-card active|dot good|data-action="clearPat"/);
+  assert.doesNotMatch(body, /auth-row active|dot good|data-action="clearPat"/);
+  assert.match(local, /class="auth-dot warn"/);
   assert.match(local, /class="auth-badge warn">未登录/);
-  assert.match(local, /qodercli login/);
+  assert.match(local, /运行 <code>qodercli login<\/code> 即可使用/);
 });
 
-test('escapes CLI errors inside the local card instead of suggesting login', () => {
-  const { body, local } = renderWebview({ account: { probeError: '<probe>', statusError: '<status>' } });
-  assert.match(body, /状态读取失败/);
-  assert.match(local, /class="auth-badge warn">探测失败/);
-  assert.match(local, /&lt;probe&gt;/);
-  assert.match(local, /&lt;status&gt;/);
-  assert.doesNotMatch(body, /<probe>|<status>|qodercli login/);
+test('escapes CLI errors in a status line instead of suggesting login', () => {
+  for (const loggedIn of [undefined, false]) {
+    const { body, local } = renderWebview({ account: { loggedIn, probeError: '<probe>', statusError: '<status>' } });
+    assert.match(body, /状态读取失败/);
+    assert.match(local, /class="auth-dot warn"/);
+    assert.match(local, /class="auth-badge warn">探测失败/);
+    assert.match(local, /class="auth-row-error" role="status">&lt;probe&gt; · &lt;status&gt;<\/div>/);
+    assert.doesNotMatch(body, /<probe>|<status>|qodercli login/);
+  }
 });
 
 test('places the only settings action in the collapsed summary after the model catalog', () => {

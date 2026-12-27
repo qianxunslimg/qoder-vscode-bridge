@@ -947,18 +947,22 @@ export class QoderControlCenter implements vscode.Disposable {
     .section { min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
     .section { padding: 12px 14px; margin-bottom: 12px; }
     .section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
-    .auth-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-    .auth-card { min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
-    .auth-card.active { border-color: var(--good); }
-    .auth-title { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
-    .auth-title h3, .auth-card p, .auth-card .catalog-state { margin: 0; }
-    .auth-badge { padding: 2px 7px; border-radius: 999px; font-size: 10px; border: 1px solid var(--line); color: var(--muted); }
-    .auth-badge.active { border-color: var(--good); color: var(--good); }
-    .auth-badge.warn { border-color: var(--warn); color: var(--warn); }
-    .auth-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 14px; margin: 0; font-size: 11px; }
-    .auth-meta dt { color: var(--muted); }
-    .auth-meta dd { min-width: 0; margin: 0; }
-    .auth-actions { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); display: flex; gap: 8px; flex-wrap: wrap; }
+    .section.account { padding-block: 10px 3px; }
+    .account .section-head { margin-bottom: 0; }
+    .auth-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; min-width: 0; }
+    .auth-row + .auth-row { border-top: 1px solid var(--line); }
+    .auth-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; border: 1.5px solid var(--muted); background: transparent; }
+    .auth-dot.good { border-color: var(--good); background: var(--good); }
+    .auth-dot.warn { border-color: var(--warn); background: var(--warn); }
+    .auth-row-main { min-width: 0; flex: 1; }
+    .auth-row-head { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; line-height: 17px; }
+    .auth-row-head h3 { margin: 0; }
+    .auth-badge { padding: 0 5px; border-radius: 3px; font-size: 10px; line-height: 15px; color: var(--muted); background: color-mix(in srgb, currentColor 12%, transparent); }
+    .auth-badge.active { color: var(--good); }
+    .auth-row-sub, .auth-row-error { font-size: 11px; line-height: 15px; color: var(--muted); }
+    .auth-badge.warn, .auth-row-error { color: var(--warn); }
+    .auth-row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
+    .auth-row-actions button { padding: 4px 10px; }
     .model-count { color: var(--muted); font-size: 11px; font-weight: 400; margin-left: 6px; }
     .models { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 12px; align-items: start; }
     .model { min-width: 0; align-self: start; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); transition: border-color .16s ease; }
@@ -1021,8 +1025,12 @@ export class QoderControlCenter implements vscode.Disposable {
     .usage-empty { color: var(--muted); }
     @media (max-width: 900px) { body { padding: 14px; } .usage-topline { align-items: flex-start; flex-direction: column; gap: 5px; } .usage-stats, .usage-meta { justify-content: flex-start; } }
     @media (max-width: 840px) { .models { grid-template-columns: minmax(0, 1fr); } }
-    @media (max-width: 720px) { .auth-grid { grid-template-columns: minmax(0, 1fr); } }
     @media (max-width: 620px) { header { align-items: flex-start; flex-direction: column; gap: 4px; } .actions { justify-content: flex-start; } }
+    @media (max-width: 560px) {
+      .auth-row { flex-wrap: wrap; row-gap: 3px; padding-block: 3px; }
+      .auth-row-actions { flex-basis: calc(100% - 18px); margin-left: 18px; }
+      .section.account { padding-block: 6px 4px; }
+    }
   </style>
 </head>
 <body>
@@ -1201,33 +1209,39 @@ export class QoderControlCenter implements vscode.Disposable {
         : cliFailed ? '<span class="auth-badge warn">探测失败</span>'
           : loggedOut ? '<span class="auth-badge warn">未登录</span>'
             : localActive ? '<span class="auth-badge active">当前使用</span>' : '<span class="auth-badge">被 PAT 覆盖</span>';
-      const loginStatus = loggedIn ? '已登录' : loggedOut ? '未登录' : checking ? '检测中…' : '未知';
-      const pathTitle = account.cliPath ? ' title="' + escapeHtml(account.cliPath) + '"' : '';
-      const localCard = '<article class="auth-card' + (localActive ? ' active' : '') + '" aria-label="方式一 · 本地 qodercli">' +
-        '<div class="auth-title"><h3>本地 qodercli</h3>' + localBadge + '</div>' +
-        '<p class="muted">' + (patActive ? '已检测到 PAT，当前优先使用 PAT；清除 PAT 后自动回退到此方式。' : '直接复用本机终端 qodercli 登录态，默认推荐，无需配置 PAT。') + '</p>' +
-        '<dl class="auth-meta">' +
-          (account.cliVersion || account.cliPath ? '<dt>CLI 版本</dt><dd' + pathTitle + '>' + escapeHtml(account.cliVersion || '未知') + '</dd>' : '') +
-          '<dt>登录状态</dt><dd>' + escapeHtml(loginStatus) + '</dd>' +
-          (account.loginMethod ? '<dt>登录方式</dt><dd>' + escapeHtml(account.loginMethod) + '</dd>' : '') +
-          (account.userType ? '<dt>用户类型</dt><dd>' + escapeHtml(account.userType) + '</dd>' : '') +
-          (account.emailMasked ? '<dt>邮箱</dt><dd>' + escapeHtml(account.emailMasked) + '</dd>' : '') +
-        '</dl>' +
-        (loggedOut && !cliFailed ? '<p>终端运行 <code>qodercli login</code> 登录即可使用。</p>' : '') +
-        (account.probeError ? '<div class="catalog-state warn" role="status">qodercli 探测失败：' + escapeHtml(account.probeError) + '</div>' : '') +
-        (account.statusError ? '<div class="catalog-state warn" role="status">qodercli status 调用失败：' + escapeHtml(account.statusError) + '</div>' : '') +
-        '</article>';
-      const patCard = '<article class="auth-card' + (patActive ? ' active' : '') + '" aria-label="方式二 · Personal Access Token">' +
-        '<div class="auth-title"><h3>PAT（可选覆盖）</h3>' +
+      const localDot = cliFailed || loggedOut ? ' warn' : localActive ? ' good' : '';
+      let localSub;
+      if (cliFailed) {
+        const errors = [account.probeError, account.statusError].filter(Boolean).map(escapeHtml);
+        localSub = '<div class="auth-row-error" role="status">' + errors.join(' · ') + '</div>';
+      } else if (checking) {
+        localSub = '<div class="auth-row-sub">正在检查本机 qodercli 登录态…</div>';
+      } else if (loggedOut) {
+        localSub = '<div class="auth-row-sub">运行 <code>qodercli login</code> 即可使用</div>';
+      } else {
+        const details = [account.loginMethod, account.userType, account.emailMasked].filter(Boolean).map(escapeHtml);
+        if (account.cliVersion) {
+          const pathTitle = account.cliPath ? ' title="' + escapeHtml(account.cliPath) + '"' : '';
+          details.unshift('<span' + pathTitle + '>' + escapeHtml(account.cliVersion) + '</span>');
+        }
+        localSub = '<div class="auth-row-sub">' + details.join(' · ') + '</div>';
+      }
+      const localRow = '<article class="auth-row' + (localActive ? ' active' : '') + '" aria-label="方式一 · 本地 qodercli">' +
+        '<span class="auth-dot' + localDot + '"></span>' +
+        '<div class="auth-row-main"><div class="auth-row-head"><h3>本地 qodercli</h3>' + localBadge + '</div>' +
+          localSub + '</div></article>';
+      const patRow = '<article class="auth-row' + (patActive ? ' active' : '') + '" aria-label="方式二 · Personal Access Token">' +
+        '<span class="auth-dot' + (patActive ? ' good' : '') + '"></span>' +
+        '<div class="auth-row-main"><div class="auth-row-head"><h3>PAT 令牌</h3>' +
           (patActive ? '<span class="auth-badge active">当前使用 · 覆盖本地</span>' : '<span class="auth-badge">未配置</span>') + '</div>' +
-        '<p class="muted">' + (patActive ? '已从 VS Code SecretStorage 或环境变量读取 PAT（不回显明文）；清除后自动回退到本地 qodercli 登录。' : '配置后优先于本地 qodercli 登录；适用于 SSH / WSL / 无浏览器环境。') + '</p>' +
-        '<div class="auth-actions"><button class="primary" data-action="setPat">' + (patActive ? '更换 PAT' : '配置 PAT') + '</button>' +
-          (patActive ? '<button class="danger" data-action="clearPat">清除 PAT</button>' : '') + '</div>' +
-        '</article>';
+          '<div class="auth-row-sub">' + (patActive ? '已存 SecretStorage · 清除后自动回退本地登录' : '可选覆盖，优先于本地登录（适用于 SSH / 无浏览器环境）') + '</div></div>' +
+        '<div class="auth-row-actions">' + (patActive
+          ? '<button data-action="setPat">更换 PAT</button><button class="danger" data-action="clearPat">清除 PAT</button>'
+          : '<button class="primary" data-action="setPat">配置 PAT</button>') + '</div></article>';
       return '<section class="section account"><div class="section-head"><h2>账号与认证</h2>' +
         '<div class="actions"><span class="status"><span class="dot' + (verified ? ' good' : '') + '"></span>' + escapeHtml(connectionLabel) + '</span>' +
         '<button data-action="refreshAccount">刷新</button></div></div>' +
-        '<div class="auth-grid">' + localCard + patCard + '</div></section>';
+        '<div class="auth-list">' + localRow + patRow + '</div></section>';
     }
     function render(state) {
       currentState = state;
