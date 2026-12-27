@@ -316,6 +316,38 @@ test('requires local qodercli login unless a PAT is supplied and reports status 
   }
 });
 
+test('non-vision models skip prior images but still reject current images', async (t) => {
+  const provider = new QoderModelProvider({ async get() {} }, () => {}, fakeClient('fake'));
+  t.after(() => provider.dispose());
+  let prompt;
+  t.mock.method(provider, 'runSession', async ({ session }) => { prompt = session.options.prompt; });
+  const textOnly = { ...model, capabilities: { imageInput: false } };
+  const first = userMessages('Screenshot');
+  first[0].content.push(new vscode.LanguageModelDataPart(new Uint8Array([1]), 'image/png'));
+  await response(provider, [...first, ...userMessages('Explain it')], {}, activeToken, textOnly).promise;
+  assert.equal(typeof prompt, 'string');
+  assert.match(prompt, /\[historical image omitted\]/);
+  await assert.rejects(response(provider, first, {}, activeToken, textOnly).promise, /does not support image input/);
+});
+
+test('budgets the CLI transcript from selected input tokens with a 48K floor and 750K ceiling', async (t) => {
+  const provider = new QoderModelProvider({ async get() {} }, () => {}, fakeClient('fake'));
+  t.after(() => provider.dispose());
+  let prompt;
+  t.mock.method(provider, 'runSession', async ({ session }) => { prompt = session.options.prompt; });
+  const messages = userMessages(`${'a'.repeat(300_000)}MIDDLE${'b'.repeat(500_000)}`);
+  for (const [contextWindow, expectedChars] of [
+    [1_000_000, 750_000],
+    [100_000, (100_000 - 8_192) * 3],
+    [12_000, 48_000],
+  ]) {
+    await response(provider, messages, { modelConfiguration: { contextWindow } }).promise;
+    const transcript = prompt.slice(prompt.indexOf('[user]'));
+    assert.equal(transcript.length, expectedChars);
+    assert.equal(transcript.includes('MIDDLE'), contextWindow === 1_000_000);
+  }
+});
+
 test('streams text and thinking through a real CLI session, records credits, and keeps prompts private', async () => {
   const fake = createFakeQoderCli();
   const recordFile = join(fake.dir, 'args.jsonl');
