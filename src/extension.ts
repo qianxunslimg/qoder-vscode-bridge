@@ -124,6 +124,22 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.workspace.onDidChangeWorkspaceFolders(resetAccountViews),
     );
   }
+  if (typeof vscode.workspace.onDidChangeConfiguration === 'function') {
+    disposables.push(
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration('qoderBridge.modelOverrides')
+          || event.affectsConfiguration('qoderBridge.maxNativeTools')) {
+          provider.notifyConfigurationChanged();
+        }
+        if (event.affectsConfiguration('qoderBridge.cliPath')) {
+          refreshCatalog();
+        }
+        if (event.affectsConfiguration('qoderBridge')) {
+          controlCenter.settingsChanged();
+        }
+      }),
+    );
+  }
 
   // Consumers/listeners first, then the provider and its log channel last.
   const orderedDisposables: vscode.Disposable[] = [

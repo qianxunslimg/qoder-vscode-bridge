@@ -6,317 +6,720 @@ import '../scripts/vscode-mock-require.cjs';
 
 const require = createRequire(import.meta.url);
 const vscode = require('vscode');
-const { QoderControlCenter, updateModelOverride } = await import('../out/controlCenter.js');
+const { QoderControlCenter, maskEmail, escapeHtml } = await import('../out/controlCenter.js');
 
-function restoreWindow(previousWindow, previousCommands) {
-  vscode.window = previousWindow;
-  vscode.commands = previousCommands;
-}
+const liveModel = {
+  id: 'gmodel',
+  name: 'GLM-5.3',
+  description: 'General reasoning model',
+  detail: 'Qoder · 0.8x · max 1M · reasoning',
+  maxInputTokens: 180_000,
+  maxOutputTokens: 8_192,
+  maxContextWindow: 1_000_000,
+  defaultContextWindow: 200_000,
+  availableContextWindows: [200_000, 400_000, 1_000_000],
+  imageInput: true,
+  isDefault: false,
+  isFree: false,
+  isReasoning: true,
+  efforts: ['high', 'low', 'max'],
+  defaultEffort: 'high',
+  supportsDisabled: true,
+  priceFactor: 0.8,
+  tags: ['reasoning'],
+};
 
-test('updateModelOverride merges, validates, and deletes per-model settings', () => {
-  let overrides = {};
-  overrides = updateModelOverride(overrides, 'Fast', { reasoningEffort: 'high' });
-  assert.deepEqual(overrides, { Fast: { reasoningEffort: 'high' } });
-  overrides = updateModelOverride(overrides, 'Fast', { contextWindow: 400_000 });
-  assert.deepEqual(overrides, { Fast: { reasoningEffort: 'high', contextWindow: 400_000 } });
-  overrides = updateModelOverride(overrides, 'Ultimate', { contextWindow: 1_000_000 });
-  assert.deepEqual(overrides, {
-    Fast: { reasoningEffort: 'high', contextWindow: 400_000 },
-    Ultimate: { contextWindow: 1_000_000 },
-  });
-  overrides = updateModelOverride(overrides, 'Fast', { contextWindow: undefined });
-  assert.deepEqual(overrides, {
-    Fast: { reasoningEffort: 'high' },
-    Ultimate: { contextWindow: 1_000_000 },
-  });
-  overrides = updateModelOverride(overrides, 'Ultimate', null);
-  assert.deepEqual(overrides, { Fast: { reasoningEffort: 'high' } });
-  overrides = updateModelOverride(overrides, 'Fast', { reasoningEffort: 'invalid', contextWindow: 1 });
-  assert.deepEqual(overrides, {});
-  assert.deepEqual(updateModelOverride(overrides, '   ', { reasoningEffort: 'low' }), {});
-});
+const liveUsage = {
+  plan: 'enterprise',
+  source: 'organization',
+  expiresAt: 1_893_456_000_000,
+  primary: {
+    used: 1502,
+    total: 10000,
+    remaining: 8498,
+    percentage: 15.02,
+    unit: 'credits',
+  },
+  organization: {
+    used: 1502,
+    total: 10000,
+    remaining: 8498,
+    percentage: 15.02,
+    unit: 'credits',
+  },
+  sessionCredits: 12.5,
+};
 
-test('login status summarizes PAT, qodercli probe, login state, and credits', async () => {
-  const previousWindow = vscode.window;
-  const previousCommands = vscode.commands;
-  const messages = [];
-  vscode.window = {
-    async showInformationMessage(message) { messages.push(message); },
+const accountFixture = {
+  loggedIn: true,
+  version: '1.1.109',
+  authSource: 'local',
+  accountType: 'enterprise',
+  loginMethod: 'browser',
+  userType: 'enterprise',
+  email: 'alice.smith@example.com',
+};
+
+function makeProvider(overrides = {}) {
+  const calls = {
+    refreshModels: 0,
+    fetchUsage: 0,
+    notify: 0,
+    catalog: 0,
   };
-  vscode.commands = {};
-  const center = new QoderControlCenter({}, {
-    async refreshModels() { return true; },
-    async getProbeInfo() { return { cliPath: '/usr/local/bin/qodercli', version: '1.1.109', helpAvailable: true }; },
+  const snapshot = {
+    models: [liveModel],
+    loadedFromQoder: true,
+    refreshedAt: 100,
+  };
+  const provider = {
+    calls,
+    async getCatalogSnapshot(options) {
+      calls.catalog += 1;
+      if (overrides.getCatalogSnapshot) return overrides.getCatalogSnapshot(options);
+      return snapshot;
+    },
+    async refreshModels() {
+      calls.refreshModels += 1;
+      if (overrides.refreshModels) return overrides.refreshModels();
+      return true;
+    },
+    async getProbeInfo() {
+      if (overrides.getProbeInfo) return overrides.getProbeInfo();
+      return { cliPath: '/usr/local/bin/qodercli', version: '1.1.109', helpAvailable: true };
+    },
     async getCliStatus() {
-      return {
-        loggedIn: true,
-        version: '1.1.109',
-        authSource: 'local',
-        accountType: 'enterprise',
-        loginMethod: 'browser',
-        userType: 'enterprise',
-        email: 'user@example.com',
-      };
+      if (overrides.getCliStatus) return overrides.getCliStatus();
+      return { ...accountFixture };
     },
-    getCreditsSnapshot() { return { turnCount: 2, totalCredits: 3.5 }; },
-  }, { async get() { return 'pat-secret'; } });
-  try {
-    await center.showLoginStatus();
-    assert.equal(messages.length, 1);
-    assert.match(messages[0], /Personal Access Token：已配置/);
-    assert.match(messages[0], /qodercli：1\.1\.109（\/usr\/local\/bin\/qodercli）/);
-    assert.match(messages[0], /本地登录：已登录/);
-    assert.match(messages[0], /认证来源：local/);
-    assert.match(messages[0], /邮箱：user@example\.com/);
-    assert.match(messages[0], /累计 credits：3\.5（2 次响应）/);
-    assert.match(messages[0], /qodercli login/);
-    assert.doesNotMatch(messages[0], /pat-secret/);
-  } finally {
-    restoreWindow(previousWindow, previousCommands);
-  }
-});
-
-test('login status reports not-logged-in local CLI and status failures clearly', async () => {
-  const previousWindow = vscode.window;
-  const previousCommands = vscode.commands;
-  const messages = [];
-  vscode.window = {
-    async showInformationMessage(message) { messages.push(message); },
+    async fetchUsageSnapshot(options) {
+      calls.fetchUsage += 1;
+      calls.lastFetchUsageOptions = options;
+      if (overrides.fetchUsageSnapshot) return overrides.fetchUsageSnapshot(options);
+      return liveUsage;
+    },
+    getUsageSnapshot() {
+      return overrides.usage;
+    },
+    getCreditsSnapshot() {
+      return overrides.credits ?? { turnCount: 2, totalCredits: 12.5, lastCredits: 0.5 };
+    },
+    notifyConfigurationChanged() {
+      calls.notify += 1;
+      overrides.onNotify?.();
+    },
   };
-  vscode.commands = {};
-  const center = new QoderControlCenter({}, {
-    async refreshModels() { return false; },
-    async getProbeInfo() { throw new Error('probe unavailable'); },
-    async getCliStatus() { throw new Error('status failed'); },
-    getCreditsSnapshot() { return { turnCount: 0, totalCredits: 0 }; },
-  }, { async get() { return undefined; } });
-  try {
-    await center.showLoginStatus();
-    assert.match(messages[0], /未配置（使用 qodercli 本地登录）/);
-    assert.match(messages[0], /qodercli 探测失败：probe unavailable/);
-    assert.match(messages[0], /qodercli status 调用失败：status failed/);
-    assert.match(messages[0], /未登录时在终端运行 qodercli login/);
-  } finally {
-    restoreWindow(previousWindow, previousCommands);
-  }
-});
-
-test('PAT configuration validates input, saves, refreshes, and clears', async () => {
-  const previousWindow = vscode.window;
-  const previousCommands = vscode.commands;
-  const saved = [];
-  const cleared = [];
-  const messages = [];
-  let input = '  token-value  ';
-  let refreshes = 0;
-  vscode.window = {
-    async showInputBox() { return input; },
-    async showInformationMessage(message) { messages.push(['info', message]); },
-    async showWarningMessage(message) { messages.push(['warning', message]); },
-  };
-  vscode.commands = {};
-  const store = {
-    async get() { return undefined; },
-    async set(value) { saved.push(value); },
-    async clear() { cleared.push(true); },
-  };
-  const center = new QoderControlCenter({}, {
-    async refreshModels() { refreshes += 1; return true; },
-  }, store);
-  try {
-    assert.equal(await center.setPat(), true);
-    assert.deepEqual(saved, ['token-value']);
-    assert.deepEqual(messages.at(-1), ['info', 'Qoder PAT 已安全保存；模型目录已就绪。']);
-
-    input = '   ';
-    assert.equal(await center.setPat(), false);
-    assert.equal(saved.length, 1);
-
-    input = 'another';
-    refreshes = 0;
-    const failingCenter = new QoderControlCenter({}, {
-      async refreshModels() { return false; },
-    }, store);
-    assert.equal(await failingCenter.setPat(), true);
-    assert.deepEqual(messages.at(-1), ['warning', 'Qoder PAT 已安全保存，但暂时无法读取模型目录；稍后可重试刷新。']);
-
-    await clearPatAndCheck(center, cleared, messages);
-  } finally {
-    restoreWindow(previousWindow, previousCommands);
-  }
-});
-
-async function clearPatAndCheck(center, cleared, messages) {
-  await center.clearPat();
-  assert.deepEqual(cleared, [true]);
-  assert.deepEqual(messages.at(-1), ['info', 'Qoder PAT 已清除；后续将使用 qodercli 本地登录。']);
+  return provider;
 }
 
-test('refreshModels reports loaded and fallback states through notifications', async () => {
+function createTokenStore(value) {
+  let current = value;
+  return {
+    async get() { return current; },
+    set(next) { current = next; },
+  };
+}
+
+function createHarness(options = {}) {
   const previousWindow = vscode.window;
   const previousCommands = vscode.commands;
+  const previousGetConfiguration = vscode.workspace.getConfiguration;
+  const panels = [];
   const messages = [];
-  let loaded = true;
-  vscode.window = {
-    async showInformationMessage(message) { messages.push(['info', message]); },
-    async showWarningMessage(message) { messages.push(['warning', message]); },
-  };
-  vscode.commands = {};
-  const center = new QoderControlCenter({}, {
-    async refreshModels() { return loaded; },
-  }, { async get() { return undefined; } });
-  try {
-    assert.equal(await center.refreshModels(), true);
-    assert.deepEqual(messages.at(-1), ['info', 'Qoder 模型目录已从 qodercli 刷新。']);
-    loaded = false;
-    assert.equal(await center.refreshModels(), false);
-    assert.deepEqual(messages.at(-1), [
-      'warning',
-      '无法从 qodercli 读取模型目录，已保留内置回退模型列表。',
-    ]);
-  } finally {
-    restoreWindow(previousWindow, previousCommands);
-  }
-});
-
-test('open loops through QuickPick actions and reports action errors without crashing', async () => {
-  const previousWindow = vscode.window;
-  const previousCommands = vscode.commands;
-  const calls = [];
-  const errors = [];
-  let step = 0;
-  vscode.window = {
-    async showQuickPick(items) {
-      calls.push(items.map((item) => item.action));
-      step += 1;
-      if (step === 1) return items.find((item) => item.action === 'refreshModels');
-      if (step === 2) return items.find((item) => item.action === 'setPat');
-      return undefined;
-    },
-    async showInputBox() { throw new Error('input exploded'); },
-    async showErrorMessage(message) { errors.push(message); },
-    async showInformationMessage() {},
-    async showWarningMessage() {},
-  };
-  vscode.commands = {};
-  let refreshes = 0;
-  const center = new QoderControlCenter({}, {
-    async refreshModels() { refreshes += 1; return true; },
-  }, { async get() { return undefined; } });
-  try {
-    await center.open();
-    assert.equal(refreshes, 1);
-    assert.equal(calls.length, 3);
-    assert.deepEqual(calls[0], [
-      'loginStatus',
-      'refreshModels',
-      'setPat',
-      'clearPat',
-      'modelOverrides',
-      'openSettings',
-      'showLog',
-    ]);
-    assert.equal(errors.length, 1);
-    assert.match(errors[0], /操作失败：input exploded/);
-    center.accountChanged();
-    center.dispose();
-  } finally {
-    restoreWindow(previousWindow, previousCommands);
-  }
-});
-
-test('configureModelOverride writes validated overrides to global settings', async () => {
-  const previousWindow = vscode.window;
-  const previousCommands = vscode.commands;
-  const originalGetConfiguration = vscode.workspace.getConfiguration;
   const writes = [];
-  let values = {};
-  const messages = [];
-  let modelPickStep = 0;
-  let field = 'reasoningEffort';
-  let inputValue = '';
+  const executed = [];
+  let values = { ...(options.config ?? {}) };
+  let updateHook;
+
   vscode.workspace.getConfiguration = () => ({
     get(key, fallback) {
-      if (key === 'modelOverrides') return values;
-      return fallback;
+      return Object.prototype.hasOwnProperty.call(values, key) ? values[key] : fallback;
     },
     async update(key, value, scope) {
-      values = value;
+      if (updateHook) await updateHook(key, value, scope);
       writes.push({ key, value, scope });
+      values = { ...values, [key]: value };
     },
   });
-  vscode.window = {
-    async showQuickPick(items) {
-      modelPickStep += 1;
-      if (modelPickStep === 1) return items[0];
-      if (modelPickStep === 2) {
-        return field === null ? items.find((item) => item.key === null) : items.find((item) => item.key === field);
-      }
-      if (modelPickStep === 3) return items.find((item) => item.value === 'high');
-      return undefined;
+  vscode.commands = {
+    async executeCommand(...args) {
+      executed.push(args);
     },
-    async showInputBox() { return inputValue; },
-    async showInformationMessage(message) { messages.push(message); },
-    async showWarningMessage() {},
-    async showErrorMessage() {},
   };
-  vscode.commands = {};
-  const center = new QoderControlCenter({}, {
-    async refreshModels() { return true; },
-    async getCatalogSnapshot() { return { models: [{ id: 'Fast', name: 'Fast' }] }; },
-  }, { async get() { return undefined; } });
+  vscode.window = {
+    createWebviewPanel(viewType, title, column, panelOptions) {
+      let disposeListener;
+      let messageListener;
+      const panel = {
+        title,
+        viewType,
+        column,
+        panelOptions,
+        iconPath: undefined,
+        revealCalls: [],
+        disposed: false,
+        webview: {
+          html: '',
+          async postMessage(message) {
+            messages.push(message);
+            return true;
+          },
+          onDidReceiveMessage(listener) {
+            messageListener = listener;
+            return { dispose() {} };
+          },
+        },
+        reveal(showColumn) {
+          this.revealCalls.push(showColumn);
+        },
+        onDidDispose(listener) {
+          disposeListener = listener;
+          return { dispose() {} };
+        },
+        dispose() {
+          this.disposed = true;
+          disposeListener?.();
+        },
+        send(message) {
+          messageListener?.(message);
+        },
+        get hasMessageListener() {
+          return typeof messageListener === 'function';
+        },
+      };
+      panels.push(panel);
+      return panel;
+    },
+  };
+
+  const provider = makeProvider(options.provider);
+  const tokenStore = createTokenStore(options.token);
+  const center = new QoderControlCenter(
+    { subscriptions: [], extensionUri: undefined },
+    provider,
+    tokenStore,
+    options.centerOptions,
+  );
+
+  return {
+    center,
+    provider,
+    panel: () => panels.at(-1),
+    panels,
+    messages,
+    writes,
+    executed,
+    stateMessages: () => messages.filter((message) => message?.type === 'state').map((message) => message.state),
+    latestState: () => {
+      const states = messages.filter((message) => message?.type === 'state');
+      return states.at(-1)?.state;
+    },
+    setUpdateHook(hook) { updateHook = hook; },
+    setConfig(patch) { values = { ...values, ...patch }; },
+    restore() {
+      vscode.window = previousWindow;
+      vscode.commands = previousCommands;
+      vscode.workspace.getConfiguration = previousGetConfiguration;
+    },
+  };
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('Timed out waiting for condition');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+const flush = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('maskEmail and escapeHtml never expose raw addresses or markup', () => {
+  assert.equal(maskEmail('alice.smith@example.com'), 'al***@example.com');
+  assert.equal(maskEmail('a@b.com'), 'a***@b.com');
+  assert.equal(maskEmail('abcdef'), 'ab***');
+  assert.equal(maskEmail('ab'), '***');
+  assert.equal(maskEmail('   '), undefined);
+  assert.equal(maskEmail(undefined), undefined);
+  assert.equal(
+    escapeHtml(`<script a="x" b='y'>&</script>`),
+    '&lt;script a=&quot;x&quot; b=&#39;y&#39;&gt;&amp;&lt;/script&gt;',
+  );
+});
+
+test('renders the restored Webview with strict CSP, nonce scripts, and accessible controls', () => {
+  const harness = createHarness();
   try {
-    await center.configureModelOverride();
-    assert.equal(writes.length, 1);
-    assert.deepEqual(writes[0], {
-      key: 'modelOverrides',
-      value: { Fast: { reasoningEffort: 'high' } },
-      scope: vscode.ConfigurationTarget.Global,
-    });
-    assert.match(messages.at(-1), /已为 Fast 设置推理强度：high/);
+    const html = harness.center.html();
+    const cspMatch = html.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/);
+    assert.ok(cspMatch);
+    const csp = cspMatch[1];
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /style-src 'unsafe-inline'/);
+    assert.match(csp, /base-uri 'none'/);
+    assert.match(csp, /form-action 'none'/);
+    assert.equal(csp.includes('unsafe-eval'), false);
+    assert.equal(csp.includes("script-src 'unsafe-inline'"), false);
+    const nonceMatch = csp.match(/script-src 'nonce-([^']+)'/);
+    assert.ok(nonceMatch);
+    assert.ok(html.includes(`<script nonce="${nonceMatch[1]}">`));
+    assert.ok(html.includes('acquireVsCodeApi()'));
 
-    modelPickStep = 0;
-    field = 'contextWindow';
-    inputValue = '300000';
-    await center.configureModelOverride();
-    assert.deepEqual(values.Fast, { reasoningEffort: 'high', contextWindow: 300_000 });
+    for (const marker of [
+      'Qoder 设置',
+      '全局设置',
+      "settingCheckbox('nativeToolLoop'",
+      "settingCheckbox('includePartialMessages'",
+      "settingNumber('nativeToolResultTimeoutMs'",
+      "settingNumber('sdkIdleTimeoutMs'",
+      "settingNumber('maxNativeTools'",
+      'data-model-setting="contextWindow"',
+      'data-model-setting="reasoningEffort"',
+      'data-action="resetModel"',
+      'data-action="refreshModels"',
+      'data-action="refreshUsage"',
+      'data-action="openSettings"',
+      'role="progressbar"',
+      'aria-valuenow',
+      'aria-label="搜索模型名称或 ID"',
+      '本地会话 credits',
+      'result.total_credits',
+    ]) {
+      assert.ok(html.includes(marker), `missing Webview marker: ${marker}`);
+    }
+    assert.equal(html.includes('onerror='), false);
 
-    modelPickStep = 0;
-    inputValue = '';
-    await center.configureModelOverride();
-    assert.deepEqual(values.Fast, { reasoningEffort: 'high' });
-
-    modelPickStep = 0;
-    field = null;
-    await center.configureModelOverride();
-    assert.deepEqual(values, {});
+    const secondHtml = harness.center.html();
+    const secondNonce = secondHtml.match(/script-src 'nonce-([^']+)'/)?.[1];
+    assert.ok(secondNonce);
+    assert.notEqual(secondNonce, nonceMatch[1]);
+    harness.center.dispose();
   } finally {
-    vscode.workspace.getConfiguration = originalGetConfiguration;
-    restoreWindow(previousWindow, previousCommands);
+    harness.restore();
   }
 });
 
-test('openSettings and showLog delegate to VS Code commands or provided callback', async () => {
-  const previousWindow = vscode.window;
-  const previousCommands = vscode.commands;
-  const executed = [];
-  vscode.window = {};
-  vscode.commands = {
-    async executeCommand(...args) { executed.push(args); },
-  };
-  let logs = 0;
-  const center = new QoderControlCenter({}, { async refreshModels() { return true; } }, {}, {
-    showLog: () => { logs += 1; },
+test('opens immediately, reveals the existing panel, masks email, and refreshes state', async () => {
+  const harness = createHarness();
+  try {
+    harness.center.open();
+    assert.equal(harness.panels.length, 1);
+    const panel = harness.panel();
+    assert.equal(panel.title, 'Qoder Control Center');
+    assert.equal(panel.panelOptions.enableScripts, true);
+    assert.equal(panel.panelOptions.retainContextWhenHidden, true);
+    assert.ok(panel.webview.html.includes('Qoder 设置'));
+    assert.equal(panel.hasMessageListener, true);
+    await waitFor(() => harness.stateMessages().length >= 1);
+
+    const state = harness.latestState();
+    assert.equal(state.patConfigured, false);
+    assert.equal(state.loadedFromQoder, true);
+    assert.equal(state.account.cliPath, '/usr/local/bin/qodercli');
+    assert.equal(state.account.cliVersion, '1.1.109');
+    assert.equal(state.account.loggedIn, true);
+    assert.equal(state.account.authSource, 'local');
+    assert.equal(state.account.emailMasked, 'al***@example.com');
+    assert.deepEqual(state.models.map((model) => model.id), ['gmodel']);
+    assert.equal(state.models[0].maxContextWindow, 1_000_000);
+    assert.equal(state.models[0].availableContextWindows.length, 3);
+    assert.equal(state.config.nativeToolLoop, true);
+    assert.equal(state.config.maxNativeTools, 91);
+    assert.deepEqual(state.sessionCredits, { turnCount: 2, totalCredits: 12.5, lastCredits: 0.5 });
+    const serialized = JSON.stringify(harness.messages);
+    assert.equal(serialized.includes('alice.smith@example.com'), false);
+    assert.ok(serialized.includes('al***@example.com'));
+
+    const beforeReveal = harness.stateMessages().length;
+    harness.center.open();
+    assert.equal(harness.panels.length, 1);
+    assert.equal(panel.revealCalls.length, 1);
+    await waitFor(() => harness.stateMessages().length > beforeReveal);
+
+    await harness.center.showLoginStatus();
+    assert.equal(harness.panels.length, 1);
+
+    harness.center.dispose();
+    assert.equal(panel.disposed, true);
+    harness.center.open();
+    assert.equal(harness.panels.length, 2);
+    await waitFor(() => harness.panels[1].webview.html.includes('Qoder 设置'));
+  } finally {
+    harness.restore();
+  }
+});
+
+test('never exposes PATs or raw emails from status failures', async () => {
+  const harness = createHarness({
+    token: 'pat-secret-value-123',
+    provider: {
+      async getProbeInfo() { throw new Error('probe failed for ops@example.com Bearer bearer-secret'); },
+      async getCliStatus() { throw new Error('status failed for owner@example.com'); },
+    },
   });
   try {
-    await center.openSettings();
-    assert.deepEqual(executed[0], ['workbench.action.openSettings', 'qoderBridge']);
-    await center.showLog();
-    assert.equal(logs, 1);
-    const fallbackCenter = new QoderControlCenter({}, { async refreshModels() { return true; } }, {});
-    await fallbackCenter.showLog();
-    assert.deepEqual(executed[1], ['workbench.action.output.toggleOutput']);
+    harness.center.open();
+    await waitFor(() => harness.stateMessages().length >= 1);
+    const state = harness.latestState();
+    assert.equal(state.patConfigured, true);
+    assert.equal(state.account.emailMasked, undefined);
+    assert.match(state.account.probeError, /probe failed for op\*\*\*@example\.com/);
+    assert.match(state.account.probeError, /Bearer \[redacted\]/);
+    assert.match(state.account.statusError, /status failed for ow\*\*\*@example\.com/);
+    const serialized = JSON.stringify(harness.messages);
+    for (const secret of [
+      'pat-secret-value-123',
+      'ops@example.com',
+      'owner@example.com',
+      'bearer-secret',
+    ]) {
+      assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
+    }
+    harness.center.dispose();
   } finally {
-    restoreWindow(previousWindow, previousCommands);
+    harness.restore();
+  }
+});
+
+test('loads live quota after ready and refreshes it on demand', async () => {
+  const harness = createHarness();
+  try {
+    harness.center.open();
+    await waitFor(() => harness.stateMessages().length >= 1);
+    harness.panel().send({ type: 'ready' });
+    await waitFor(() => harness.latestState()?.usageStatus === 'loaded');
+    const state = harness.latestState();
+    assert.equal(state.usage.source, 'organization');
+    assert.equal(state.usage.primary.remaining, 8498);
+    assert.equal(typeof state.usageUpdatedAt, 'number');
+    assert.equal(state.usageMessage, undefined);
+    assert.equal(harness.provider.calls.fetchUsage, 1);
+    assert.deepEqual(harness.provider.calls.lastFetchUsageOptions, { force: false });
+
+    harness.panel().send({ type: 'refreshUsage' });
+    await waitFor(() => harness.provider.calls.fetchUsage === 2);
+    await waitFor(() => harness.latestState()?.usageStatus === 'loaded');
+    assert.deepEqual(harness.provider.calls.lastFetchUsageOptions, { force: true });
+    assert.equal(harness.latestState().usage.primary.remaining, 8498);
+    harness.center.dispose();
+  } finally {
+    harness.restore();
+  }
+});
+
+test('shows an honest session credits summary when quota details are unavailable', async () => {
+  const harness = createHarness({
+    provider: {
+      async fetchUsageSnapshot() { return undefined; },
+    },
+  });
+  try {
+    harness.center.open();
+    await waitFor(() => harness.stateMessages().length >= 1);
+    harness.panel().send({ type: 'ready' });
+    await waitFor(() => harness.latestState()?.usageStatus === 'unavailable');
+    const state = harness.latestState();
+    assert.equal(state.usage, undefined);
+    assert.match(state.usageMessage, /本地会话 credits 摘要/);
+    assert.deepEqual(state.sessionCredits, { turnCount: 2, totalCredits: 12.5, lastCredits: 0.5 });
+    assert.equal(harness.provider.calls.fetchUsage, 1);
+    harness.center.dispose();
+  } finally {
+    harness.restore();
+  }
+});
+
+test('sanitizes usage errors and ignores stale usage responses', async () => {
+  const pending = [];
+  let mode = 'defer';
+  const harness = createHarness({
+    provider: {
+      fetchUsageSnapshot(options) {
+        if (mode === 'throw') throw new Error('usage failed for user@example.com');
+        return new Promise((resolve, reject) => {
+          pending.push({ resolve, reject, options });
+        });
+      },
+    },
+  });
+  try {
+    harness.center.open();
+    await waitFor(() => harness.stateMessages().length >= 1);
+    harness.panel().send({ type: 'refreshUsage' });
+    await waitFor(() => pending.length === 1);
+    harness.panel().send({ type: 'refreshUsage' });
+    await waitFor(() => pending.length === 2);
+
+    pending[1].resolve({
+      plan: 'enterprise',
+      source: 'organization',
+      primary: { used: 10, total: 100, remaining: 90, percentage: 10, unit: 'credits' },
+    });
+    await waitFor(() => harness.latestState()?.usage?.primary?.remaining === 90);
+    pending[0].resolve({
+      plan: 'enterprise',
+      source: 'organization',
+      primary: { used: 50, total: 100, remaining: 50, percentage: 50, unit: 'credits' },
+    });
+    await flush(30);
+    assert.equal(harness.latestState().usage.primary.remaining, 90);
+
+    mode = 'throw';
+    harness.panel().send({ type: 'refreshUsage' });
+    await waitFor(() => harness.latestState()?.usageStatus === 'error');
+    const state = harness.latestState();
+    assert.match(state.usageMessage, /usage failed for us\*\*\*@example\.com/);
+    assert.equal(state.usageMessage.includes('user@example.com'), false);
+    assert.equal(state.usage.primary.remaining, 90);
+    harness.center.dispose();
+  } finally {
+    harness.restore();
+  }
+});
+
+test('catalog refresh failures preserve usage, sanitize errors, and keep the panel open', async () => {
+  let catalogMode = 'live';
+  const harness = createHarness({
+    provider: {
+      async refreshModels() { return catalogMode !== 'fallback'; },
+      async getCatalogSnapshot() {
+        if (catalogMode === 'throw') throw new Error('catalog exploded for user@example.com');
+        if (catalogMode === 'fallback') {
+          return { models: [liveModel], loadedFromQoder: false, refreshedAt: 200 };
+        }
+        return { models: [liveModel], loadedFromQoder: true, refreshedAt: 100 };
+      },
+    },
+  });
+  try {
+    harness.center.open();
+    await waitFor(() => harness.stateMessages().length >= 1);
+    harness.panel().send({ type: 'ready' });
+    await waitFor(() => harness.latestState()?.usageStatus === 'loaded');
+    const usageRequests = harness.provider.calls.fetchUsage;
+
+    catalogMode = 'fallback';
+    harness.panel().send({ type: 'refreshModels' });
+    await waitFor(() => harness.latestState()?.catalogStatus === 'error');
+    const fallbackState = harness.latestState();
+    assert.match(fallbackState.catalogMessage, /目录读取失败/);
+    assert.equal(fallbackState.usageStatus, 'loaded');
+    assert.equal(fallbackState.usage.primary.remaining, 8498);
+    assert.equal(harness.provider.calls.fetchUsage, usageRequests);
+
+    catalogMode = 'throw';
+    harness.panel().send({ type: 'refreshModels' });
+    await waitFor(() => harness.messages.some((message) => message?.type === 'error'));
+    const errors = harness.messages.filter((message) => message?.type === 'error');
+    assert.match(errors.at(-1).message, /catalog exploded for us\*\*\*@example\.com/);
+    assert.equal(errors.at(-1).message.includes('user@example.com'), false);
+    assert.equal(harness.panels.length, 1);
+    assert.equal(harness.panel().disposed, false);
+    assert.equal(harness.latestState().usage.primary.remaining, 8498);
+
+    catalogMode = 'live';
+    harness.center.settingsChanged();
+    await waitFor(() => harness.stateMessages().at(-1)?.loadedFromQoder === true);
+    assert.equal(harness.latestState().usage.primary.remaining, 8498);
+
+    harness.panel().send(null);
+    harness.panel().send('malformed');
+    harness.panel().send([]);
+    harness.panel().send({ type: 'setSetting', key: 'cliPath', value: '/tmp/evil' });
+    await flush(20);
+    assert.equal(harness.writes.length, 0);
+    harness.center.dispose();
+  } finally {
+    harness.restore();
+  }
+});
+
+test('validates and serializes global settings writes and reports errors in place', async () => {
+  const harness = createHarness();
+  try {
+    harness.center.open();
+    await waitFor(() => harness.stateMessages().length >= 1);
+    const panel = harness.panel();
+    panel.send(null);
+    panel.send('bad');
+    panel.send([]);
+    panel.send({ type: 'setSetting', key: 'unknownKey', value: true });
+    panel.send({ type: 'setSetting', key: 'nativeToolLoop', value: 'yes' });
+    await flush(20);
+    assert.equal(harness.writes.length, 0, JSON.stringify(harness.writes));
+    assert.equal(harness.provider.calls.notify, 0);
+
+    const validSettings = [
+      ['debugLogging', true, true],
+      ['maxNativeTools', 999, 128],
+      ['sdkIdleTimeoutMs', 1, 30_000],
+      ['nativeToolResultTimeoutMs', 9_999_999, 1_800_000],
+      ['maxInlineReferenceChars', -10, 0],
+      ['includePartialMessages', false, false],
+    ];
+    for (const [key, value] of validSettings) {
+      panel.send({ type: 'setSetting', key, value });
+    }
+    await waitFor(() => harness.writes.length === validSettings.length);
+    await waitFor(() => harness.provider.calls.notify === validSettings.length);
+    for (let index = 0; index < validSettings.length; index += 1) {
+      const [key, value, expected] = validSettings[index];
+      assert.deepEqual(harness.writes[index], {
+        key,
+        value: expected,
+        scope: vscode.ConfigurationTarget.Global,
+      });
+    }
+    await waitFor(() => harness.messages.filter((message) => message?.type === 'saved').length >= validSettings.length);
+    assert.equal(harness.messages.some((message) => message?.type === 'error'), false);
+
+    let releaseFirst;
+    let blockedOnce = false;
+    const updateOrder = [];
+    let failEmailError = false;
+    harness.setUpdateHook(async (key) => {
+      updateOrder.push(key);
+      if (key === 'nativeToolLoop' && !blockedOnce) {
+        blockedOnce = true;
+        await new Promise((resolve) => { releaseFirst = resolve; });
+      }
+      if (failEmailError && key === 'debugLogging') {
+        throw new Error('disk full for user@example.com');
+      }
+    });
+    const writesBefore = harness.writes.length;
+    panel.send({ type: 'setSetting', key: 'nativeToolLoop', value: false });
+    panel.send({ type: 'setSetting', key: 'includePartialMessages', value: true });
+    await waitFor(() => updateOrder.length === 1);
+    await flush(20);
+    assert.deepEqual(updateOrder, ['nativeToolLoop']);
+    assert.equal(harness.writes.length, writesBefore);
+    releaseFirst();
+    await waitFor(() => harness.writes.length === writesBefore + 2);
+    assert.deepEqual(updateOrder, ['nativeToolLoop', 'includePartialMessages']);
+    assert.equal(harness.writes.at(-2).value, false);
+    assert.equal(harness.writes.at(-1).value, true);
+
+    failEmailError = true;
+    const errorCount = harness.messages.filter((message) => message?.type === 'error').length;
+    panel.send({ type: 'setSetting', key: 'debugLogging', value: true });
+    await waitFor(() => harness.messages.filter((message) => message?.type === 'error').length === errorCount + 1);
+    const errorMessage = harness.messages.filter((message) => message?.type === 'error').at(-1);
+    assert.match(errorMessage.message, /^保存失败：disk full for us\*\*\*@example\.com/);
+    assert.equal(errorMessage.message.includes('user@example.com'), false);
+    assert.equal(harness.panels.length, 1);
+    assert.ok(harness.panel().webview.html.includes('Qoder 设置'));
+
+    failEmailError = false;
+    const writesBeforeRecovery = harness.writes.length;
+    panel.send({ type: 'setSetting', key: 'nativeToolLoop', value: true });
+    await waitFor(() => harness.writes.length === writesBeforeRecovery + 1);
+    assert.equal(harness.writes.at(-1).value, true);
+    harness.center.dispose();
+  } finally {
+    harness.restore();
+  }
+});
+
+test('writes validated model overrides and resets them immediately', async () => {
+  const harness = createHarness({
+    config: {
+      modelOverrides: { gmodel: { contextWindow: 200_000, reasoningEffort: 'low' } },
+    },
+  });
+  try {
+    harness.center.open();
+    await waitFor(() => harness.stateMessages().length >= 1);
+    assert.deepEqual(harness.latestState().models[0].override, {
+      contextWindow: 200_000,
+      reasoningEffort: 'low',
+    });
+    const panel = harness.panel();
+
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel', key: 'contextWindow', value: 300_000 });
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel', key: 'unknown', value: 1 });
+    panel.send({ type: 'setModelSetting', modelId: 'missing', key: 'contextWindow', value: 400_000 });
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel', key: 'reasoningEffort', value: 'bogus' });
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel', key: 'contextWindow', value: -5 });
+    await flush(30);
+    assert.equal(harness.writes.length, 0, JSON.stringify(harness.writes));
+    assert.equal(harness.provider.calls.notify, 0);
+
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel', key: 'contextWindow', value: 400_000 });
+    await waitFor(() => harness.writes.length === 1);
+    await waitFor(() => harness.provider.calls.notify === 1);
+    assert.deepEqual(harness.writes[0], {
+      key: 'modelOverrides',
+      value: { gmodel: { contextWindow: 400_000, reasoningEffort: 'low' } },
+      scope: vscode.ConfigurationTarget.Global,
+    });
+    await waitFor(() => harness.latestState()?.models?.[0]?.override?.contextWindow === 400_000);
+
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel', key: 'reasoningEffort', value: 'max' });
+    await waitFor(() => harness.writes.length === 2);
+    assert.deepEqual(harness.writes[1].value, {
+      gmodel: { contextWindow: 400_000, reasoningEffort: 'max' },
+    });
+
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel', key: 'reasoningEffort', value: 'auto' });
+    await waitFor(() => harness.writes.length === 3);
+    assert.deepEqual(harness.writes[2].value, { gmodel: { contextWindow: 400_000 } });
+
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel', key: 'contextWindow', value: '__model_default__' });
+    await waitFor(() => harness.writes.length === 4);
+    assert.deepEqual(harness.writes[3].value, {});
+    await waitFor(() => harness.latestState()?.models?.[0]?.override === undefined);
+
+    panel.send({ type: 'resetModel', modelId: 'gmodel' });
+    await flush(20);
+    assert.equal(harness.writes.length, 4);
+
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel', key: 'contextWindow', value: 200_000 });
+    await waitFor(() => harness.writes.length === 5);
+    assert.deepEqual(harness.writes[4].value, { gmodel: { contextWindow: 200_000 } });
+    const notifyBeforeReset = harness.provider.calls.notify;
+    panel.send({ type: 'resetModel', modelId: 'gmodel' });
+    await waitFor(() => harness.writes.length === 6);
+    assert.deepEqual(harness.writes[5].value, {});
+    await waitFor(() => harness.provider.calls.notify === notifyBeforeReset + 1);
+    await waitFor(() => harness.latestState()?.models?.[0]?.override === undefined);
+
+    panel.send({ type: 'resetModel' });
+    panel.send({ type: 'setModelSetting', modelId: 'gmodel' });
+    await flush(20);
+    assert.equal(harness.writes.length, 6);
+    harness.center.dispose();
+  } finally {
+    harness.restore();
+  }
+});
+
+test('delegates openSettings, PAT, and log actions safely', async () => {
+  let logs = 0;
+  const harness = createHarness({
+    centerOptions: { showLog: () => { logs += 1; } },
+  });
+  try {
+    harness.center.showLog();
+    assert.equal(logs, 1);
+    harness.center.open();
+    await waitFor(() => harness.stateMessages().length >= 1);
+    const panel = harness.panel();
+    panel.send({ type: 'openSettings' });
+    await waitFor(() => harness.executed.length === 1);
+    assert.deepEqual(harness.executed[0], [
+      'workbench.action.openSettings',
+      '@ext:qianxunslimg.qoder-vscode-bridge',
+    ]);
+    panel.send({ type: 'setPat' });
+    await waitFor(() => harness.executed.length === 2);
+    assert.deepEqual(harness.executed[1], ['qoderBridge.setPat']);
+    panel.send({ type: 'clearPat' });
+    await waitFor(() => harness.executed.length === 3);
+    assert.deepEqual(harness.executed[2], ['qoderBridge.clearPat']);
+    await flush(30);
+    assert.equal(harness.messages.some((message) => message?.type === 'error'), false);
+  } finally {
+    harness.restore();
   }
 });

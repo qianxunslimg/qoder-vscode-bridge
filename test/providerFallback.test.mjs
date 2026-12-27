@@ -16,11 +16,12 @@ const {
   isNativeToolCallId,
   latestNativeToolResult,
   latestNativeToolResults,
+  readModelConfiguration,
   reportThinkingDelta,
   supportsLanguageModelThinkingPart,
   thinkingDelta,
 } = await import('../out/provider.js');
-const { DEFAULT_CLI_CAPABILITIES } = await import('../out/qoderCli.js');
+const { DEFAULT_CLI_CAPABILITIES, QoderCliClient } = await import('../out/qoderCli.js');
 
 const model = {
   id: 'Fast',
@@ -612,3 +613,333 @@ test('disposing the provider rejects future calls and closes active sessions', a
 function rmFake(fake) {
   rmSync(fake.dir, { recursive: true, force: true });
 }
+
+
+test('loads real SDK metadata, applies modelOverrides live, and exposes picker schemas', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'sdk-provider.jsonl');
+  const logs = [];
+  const originalConfigListener = vscode.workspace.onDidChangeConfiguration;
+  let configListener;
+  try {
+    vscode.workspace.onDidChangeConfiguration = (listener) => {
+      configListener = listener;
+      return { dispose() { configListener = undefined; } };
+    };
+    const env = { ...process.env, FAKE_QODER_ARGS_FILE: recordFile };
+    const client = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => env,
+    });
+    const provider = new QoderModelProvider(
+      { async get() { return 'fixture-pat'; } },
+      (line) => logs.push(line),
+      client,
+    );
+    let modelsChanged = 0;
+    provider.onDidChangeLanguageModelChatInformation(() => { modelsChanged += 1; });
+
+    assert.equal(await provider.refreshModels(), true);
+    assert.equal(modelsChanged, 1);
+    assert.ok(fake.readRecords(recordFile).some((record) => record.event === 'spawn' && record.args.includes('--sdk')));
+    const snapshot = await provider.getCatalogSnapshot();
+    assert.equal(snapshot.loadedFromQoder, true);
+    assert.deepEqual(snapshot.models.map((item) => item.id), ['auto', 'gmodel', 'eff']);
+    const offlineSnapshot = await provider.getCatalogSnapshot({ allowNetwork: false });
+    assert.equal(offlineSnapshot.loadedFromQoder, true);
+    assert.deepEqual(offlineSnapshot.models.map((item) => item.id), ['auto', 'gmodel', 'eff']);
+    const gmodel = snapshot.models.find((item) => item.id === 'gmodel');
+    assert.equal(gmodel?.name, 'GLM-5.3');
+    assert.equal(gmodel?.maxInputTokens, 180_000);
+    assert.equal(gmodel?.availableContextWindows?.at(-1), 1_000_000);
+    assert.equal(gmodel?.imageInput, true);
+    assert.deepEqual(gmodel?.efforts, ['high', 'low', 'max']);
+
+    assert.equal(typeof configListener, 'function');
+    configListener({ affectsConfiguration: (section) => section === 'qoderBridge.modelOverrides' });
+    assert.equal(modelsChanged, 2);
+    configListener({ affectsConfiguration: () => false });
+    assert.equal(modelsChanged, 2);
+    configListener({ affectsConfiguration: (section) => section === 'qoderBridge.cliPath' });
+    assert.equal(modelsChanged, 3);
+
+    const info = await withConfig({
+      maxNativeTools: 32,
+      modelOverrides: {
+        gmodel: { contextWindow: 400_000, reasoningEffort: 'high' },
+      },
+    }, () => provider.provideLanguageModelChatInformation({}, activeToken));
+    assert.equal(info.length, 3);
+    const gmodelInfo = info.find((item) => item.id === 'gmodel');
+    assert.equal(gmodelInfo.maxContextWindowTokens, 400_000);
+    assert.equal(gmodelInfo.maxContextWindow, 400_000);
+    assert.equal(gmodelInfo.maxInputTokens, 391_808);
+    assert.equal(gmodelInfo.capabilities.imageInput, true);
+    assert.equal(gmodelInfo.capabilities.toolCalling, 32);
+    assert.deepEqual(gmodelInfo.configurationSchema?.properties.contextWindow?.enum, [
+      200_000,
+      400_000,
+      1_000_000,
+    ]);
+    assert.equal(gmodelInfo.configurationSchema?.properties.contextWindow?.default, 400_000);
+    assert.deepEqual(gmodelInfo.configurationSchema?.properties.reasoningEffort?.enum, [
+      'auto',
+      'high',
+      'low',
+      'max',
+      'off',
+    ]);
+    assert.equal(gmodelInfo.configurationSchema?.properties.reasoningEffort?.default, 'high');
+
+    const autoInfo = info.find((item) => item.id === 'auto');
+    assert.equal(autoInfo.maxContextWindowTokens, 1_000_000);
+    assert.equal(autoInfo.maxInputTokens, 991_808);
+    assert.equal(autoInfo.configurationSchema?.properties.contextWindow?.default, 1_000_000);
+    assert.equal(autoInfo.configurationSchema?.properties.reasoningEffort, undefined);
+
+    const effInfo = info.find((item) => item.id === 'eff');
+    assert.equal(effInfo.maxContextWindowTokens, 200_000);
+    assert.equal(effInfo.maxInputTokens, 191_808);
+    assert.equal(effInfo.capabilities.imageInput, false);
+    assert.equal('configurationSchema' in effInfo, false);
+
+    const unadvertised = await withConfig({
+      modelOverrides: {
+        gmodel: { contextWindow: 300_000, contextWindowPolicy: 'default' },
+      },
+    }, () => provider.provideLanguageModelChatInformation({}, activeToken));
+    const explicitInfo = unadvertised.find((item) => item.id === 'gmodel');
+    assert.equal(explicitInfo.maxContextWindowTokens, 300_000);
+    assert.equal(explicitInfo.maxInputTokens, 291_808);
+    assert.deepEqual(explicitInfo.configurationSchema?.properties.contextWindow?.enum, [
+      200_000,
+      300_000,
+      400_000,
+      1_000_000,
+    ]);
+
+    const defaultPolicy = await withConfig({
+      modelOverrides: { gmodel: { contextWindowPolicy: 'default' } },
+    }, () => provider.provideLanguageModelChatInformation({}, activeToken));
+    const policyInfo = defaultPolicy.find((item) => item.id === 'gmodel');
+    assert.equal(policyInfo.maxContextWindowTokens, 200_000);
+    assert.equal(policyInfo.maxInputTokens, 191_808);
+    assert.equal(policyInfo.configurationSchema?.properties.contextWindow?.default, 200_000);
+
+    assert.equal(logs.join('\n').includes('fixture-pat'), false);
+    provider.dispose();
+  } finally {
+    if (originalConfigListener === undefined) delete vscode.workspace.onDidChangeConfiguration;
+    else vscode.workspace.onDidChangeConfiguration = originalConfigListener;
+    rmFake(fake);
+  }
+});
+
+test('falls back to --list-models when --sdk metadata is unavailable', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'sdk-fallback.jsonl');
+  const logs = [];
+  try {
+    const env = { ...process.env, FAKE_QODER_ARGS_FILE: recordFile };
+    const client = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => ({ ...env, FAKE_QODER_SDK_FAIL_METHODS: 'get_models' }),
+    });
+    const provider = new QoderModelProvider(
+      { async get() { return undefined; } },
+      (line) => logs.push(line),
+      client,
+    );
+    assert.equal(await provider.refreshModels(), true);
+    const snapshot = await provider.getCatalogSnapshot();
+    assert.equal(snapshot.loadedFromQoder, true);
+    assert.deepEqual(snapshot.models.map((item) => item.id), [
+      'Auto',
+      'Ultimate',
+      'Fast',
+      'Efficient',
+      'Qwen3.8-Max',
+    ]);
+    const records = fake.readRecords(recordFile);
+    assert.ok(records.some((record) => record.event === 'spawn' && record.args.includes('--sdk')));
+    assert.ok(records.some((record) => !record.sdk && record.args.includes('--list-models')));
+    assert.ok(logs.some((line) => line.includes('model_catalog_sdk_fallback')));
+    assert.equal(snapshot.models[0].maxContextWindow, undefined);
+    provider.dispose();
+  } finally {
+    rmFake(fake);
+  }
+});
+
+test('falls back when SDK metadata is empty and reads picker modelConfiguration safely', async () => {
+  const fake = createFakeQoderCli();
+  const logs = [];
+  try {
+    const base = fakeClient(fake.cliPath, {
+      listModels: async () => ['Fast', 'GLM-5.4'],
+    });
+    const client = {
+      ...base,
+      async listModelCatalog() { return []; },
+    };
+    const provider = new QoderModelProvider({ async get() { return undefined; } }, (line) => logs.push(line), client);
+    const snapshot = await provider.getCatalogSnapshot();
+    assert.equal(snapshot.loadedFromQoder, true);
+    assert.deepEqual(snapshot.models.map((item) => item.id), ['Fast', 'GLM-5.4']);
+    assert.ok(logs.some((line) => line.includes('model_catalog_sdk_fallback')));
+    provider.dispose();
+  } finally {
+    rmFake(fake);
+  }
+
+  assert.deepEqual(readModelConfiguration(undefined), {});
+  assert.deepEqual(readModelConfiguration({}), {});
+  assert.deepEqual(readModelConfiguration({ modelConfiguration: { contextWindow: '400000', reasoningEffort: 'high' } }), {
+    contextWindow: 400_000,
+    reasoningEffort: 'high',
+  });
+  assert.deepEqual(readModelConfiguration({ modelConfiguration: { contextSize: 300_000 } }), {
+    contextWindow: 300_000,
+  });
+  assert.deepEqual(readModelConfiguration({ modelConfiguration: { contextWindow: 512, reasoningEffort: 'bogus' } }), {});
+  assert.deepEqual(readModelConfiguration({ modelConfiguration: { contextWindow: 20_000_000 } }), {});
+  assert.deepEqual(readModelConfiguration({ modelConfiguration: [] }), {});
+});
+
+test('uses picker modelConfiguration for requests and otherwise honors overrides', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'picker-config.jsonl');
+  try {
+    await withEnv({
+      FAKE_QODER_ARGS_FILE: recordFile,
+      FAKE_QODER_TEXT: 'picker answer',
+    }, async () => {
+      const client = new QoderCliClient({
+        configuredPath: () => fake.cliPath,
+      });
+      const provider = new QoderModelProvider(
+        { async get() { return 'fixture-pat'; } },
+        () => {},
+        client,
+      );
+      await provider.refreshModels();
+      const selectedModel = {
+        id: 'gmodel',
+        name: 'GLM-5.3',
+        family: 'qoder',
+        version: 'gmodel',
+        maxInputTokens: 391_808,
+        maxOutputTokens: 8_192,
+        isBYOK: true,
+        isUserSelectable: true,
+        capabilities: { toolCalling: true, imageInput: true },
+      };
+
+      await withConfig({
+        modelOverrides: { gmodel: { contextWindow: 200_000, reasoningEffort: 'low' } },
+      }, async () => {
+        let before = fake.readRecords(recordFile).length;
+        const picked = response(provider, userMessages('picker config'), {
+          tools: [],
+          modelConfiguration: { contextWindow: 400_000, reasoningEffort: 'high' },
+        }, activeToken, selectedModel);
+        await picked.promise;
+        const pickedRecord = fake.readRecords(recordFile).slice(before)
+          .find((record) => record.args.includes('--context-window'));
+        assert.ok(pickedRecord, JSON.stringify(fake.readRecords(recordFile).slice(before)));
+        assert.equal(
+          pickedRecord.args[pickedRecord.args.indexOf('--context-window') + 1],
+          '400000',
+        );
+        assert.equal(
+          pickedRecord.args[pickedRecord.args.indexOf('--reasoning-effort') + 1],
+          'high',
+        );
+
+        before = fake.readRecords(recordFile).length;
+        const fromOverride = response(provider, userMessages('override config'), {
+          tools: [],
+          modelConfiguration: { contextWindow: 512, reasoningEffort: 'bogus' },
+        }, activeToken, selectedModel);
+        await fromOverride.promise;
+        const overrideRecord = fake.readRecords(recordFile).slice(before)
+          .find((record) => record.args.includes('--context-window'));
+        assert.ok(overrideRecord);
+        assert.equal(
+          overrideRecord.args[overrideRecord.args.indexOf('--context-window') + 1],
+          '200000',
+        );
+        assert.equal(
+          overrideRecord.args[overrideRecord.args.indexOf('--reasoning-effort') + 1],
+          'low',
+        );
+      });
+      provider.dispose();
+    });
+  } finally {
+    rmFake(fake);
+  }
+});
+
+test('fetches live usage through the SDK, caches it, emits events, and falls back cleanly', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'usage-provider.jsonl');
+  const logs = [];
+  let now = 50_000;
+  try {
+    const env = { ...process.env, FAKE_QODER_ARGS_FILE: recordFile };
+    const client = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => env,
+      now: () => now,
+    });
+    const provider = new QoderModelProvider(
+      { async get() { return 'fixture-pat'; } },
+      (line) => logs.push(line),
+      client,
+      { now: () => now },
+    );
+    let usageEvents = 0;
+    provider.onDidChangeUsage(() => { usageEvents += 1; });
+    const usageRequests = () => fake.readRecords(recordFile)
+      .filter((record) => record.event === 'request' && record.subtype === 'daemon.get_usage_info').length;
+
+    const snapshot = await provider.fetchUsageSnapshot();
+    assert.equal(snapshot?.source, 'organization');
+    assert.equal(snapshot?.primary?.remaining, 8498);
+    assert.equal(provider.getUsageSnapshot(), snapshot);
+    assert.equal(usageEvents, 1);
+    assert.equal(usageRequests(), 1);
+
+    assert.equal(await provider.fetchUsageSnapshot(), snapshot);
+    assert.equal(usageRequests(), 1);
+    assert.equal(usageEvents, 1);
+
+    await provider.refreshUsage({ force: true });
+    assert.equal(usageRequests(), 2);
+    assert.equal(usageEvents, 2);
+
+    provider.resetCredits();
+    assert.equal(provider.getUsageSnapshot(), undefined);
+    assert.equal(usageEvents, 3);
+    assert.equal(logs.join('\n').includes('fixture-pat'), false);
+    provider.dispose();
+
+    const failingLogs = [];
+    const failingClient = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => ({ ...env, FAKE_QODER_SDK_FAIL_METHODS: 'get_usage_info' }),
+    });
+    const failingProvider = new QoderModelProvider(
+      { async get() { return undefined; } },
+      (line) => failingLogs.push(line),
+      failingClient,
+    );
+    assert.equal(await failingProvider.fetchUsageSnapshot(), undefined);
+    assert.equal(failingProvider.getUsageSnapshot(), undefined);
+    assert.ok(failingLogs.some((line) => line.includes('usage_unavailable')));
+    failingProvider.dispose();
+  } finally {
+    rmFake(fake);
+  }
+});

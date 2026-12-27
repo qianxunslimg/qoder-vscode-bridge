@@ -1,4 +1,5 @@
 import type * as vscode from 'vscode';
+import type { UsageBucketSnapshot, UsageSnapshot } from './usagePresentation.js';
 
 export interface QoderCreditsSnapshot {
   readonly turnCount: number;
@@ -11,6 +12,9 @@ export interface QoderCreditsSource {
   getCreditsSnapshot(): QoderCreditsSnapshot;
   onDidChangeCredits(listener: () => void): vscode.Disposable;
   getCreditSourceDescription?(): string;
+  getUsageSnapshot?(): UsageSnapshot | undefined;
+  refreshUsage?(): Promise<unknown> | unknown;
+  onDidChangeUsage?(listener: () => void): vscode.Disposable;
 }
 
 function formatCredits(value: number): string {
@@ -30,8 +34,32 @@ function formatTime(timestamp: number | undefined): string {
   }
 }
 
+function formatQuotaValue(value: number | undefined, unit: string): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '未提供';
+  return `${formatCredits(value)} ${unit}`;
+}
+
+function usageSourceLabel(usage: UsageSnapshot): string {
+  if (usage.source === 'organization') return '组织资源包';
+  if (usage.source === 'personal') return '个人配额';
+  return '配额';
+}
+
+function bucketTooltipLines(label: string, bucket: UsageBucketSnapshot): string[] {
+  const used = formatQuotaValue(bucket.used, bucket.unit);
+  const total = formatQuotaValue(bucket.total, bucket.unit);
+  const remaining = formatQuotaValue(bucket.remaining, bucket.unit);
+  const percent = typeof bucket.percentage === 'number' && Number.isFinite(bucket.percentage)
+    ? `${Math.round(bucket.percentage * 100) / 100}%`
+    : '未提供';
+  return [
+    `${label}：已用 ${used} / 总量 ${total}（${percent}），剩余 ${remaining}`,
+  ];
+}
+
 export class QoderUsageStatusBar implements vscode.Disposable {
   private subscription?: vscode.Disposable;
+  private usageSubscription?: vscode.Disposable;
   private disposed = false;
 
   constructor(
@@ -44,11 +72,16 @@ export class QoderUsageStatusBar implements vscode.Disposable {
     if (!this.subscription) {
       this.subscription = this.source.onDidChangeCredits(() => this.refresh());
     }
+    if (!this.usageSubscription && typeof this.source.onDidChangeUsage === 'function') {
+      this.usageSubscription = this.source.onDidChangeUsage(() => this.refresh());
+    }
     this.refresh();
+    this.requestUsageRefresh();
   }
 
   public reset(): void {
     this.refresh();
+    this.requestUsageRefresh();
   }
 
   public refresh(): void {
@@ -56,6 +89,14 @@ export class QoderUsageStatusBar implements vscode.Disposable {
     const snapshot = this.source.getCreditsSnapshot();
     const turnCount = Math.max(0, Math.floor(snapshot.turnCount || 0));
     const hasCredits = turnCount > 0 && Number.isFinite(snapshot.totalCredits);
+    const usage = this.source.getUsageSnapshot?.();
+    const primary = usage?.primary;
+    if (usage && primary) {
+      this.renderUsage(usage, primary, snapshot, turnCount, hasCredits);
+      this.item.command = 'qoderBridge.openControlCenter';
+      this.item.show();
+      return;
+    }
     if (!hasCredits) {
       this.item.text = 'Qoder --';
       this.item.tooltip = [
@@ -86,10 +127,64 @@ export class QoderUsageStatusBar implements vscode.Disposable {
     this.item.show();
   }
 
+  private renderUsage(
+    usage: UsageSnapshot,
+    primary: UsageBucketSnapshot,
+    snapshot: QoderCreditsSnapshot,
+    turnCount: number,
+    hasCredits: boolean,
+  ): void {
+    const unit = primary.unit || 'credits';
+    if (typeof primary.remaining === 'number' && Number.isFinite(primary.remaining)) {
+      this.item.text = `Qoder ${formatCredits(primary.remaining)} ${unit}`;
+    } else if (typeof primary.percentage === 'number' && Number.isFinite(primary.percentage)) {
+      this.item.text = `Qoder ${Math.round(primary.percentage)}% 已用`;
+    } else {
+      this.item.text = 'Qoder 配额';
+    }
+    const tooltip = [
+      `Qoder 配额（${usageSourceLabel(usage)}）`,
+      '',
+      ...bucketTooltipLines(usageSourceLabel(usage), primary),
+      ...(usage.organization && usage.organization !== primary
+        ? bucketTooltipLines('组织资源包', usage.organization)
+        : []),
+      ...(usage.personal && usage.personal !== primary
+        ? bucketTooltipLines('个人配额', usage.personal)
+        : []),
+      `方案：${usage.plan}`,
+    ];
+    if (usage.expiresAt) {
+      tooltip.push(`到期：${new Date(usage.expiresAt).toLocaleString('zh-CN', { hour12: false })}`);
+    }
+    tooltip.push('数据来源：qodercli --sdk daemon.get_usage_info');
+    if (hasCredits) {
+      tooltip.push(`本地会话累计：${formatCredits(snapshot.totalCredits)} credits（${turnCount} 次响应）`);
+    }
+    tooltip.push('', '点击打开 Control Center。');
+    this.item.tooltip = tooltip.join('\n');
+  }
+
+  private requestUsageRefresh(): void {
+    if (this.disposed) return;
+    const refresh = this.source.refreshUsage;
+    if (typeof refresh !== 'function') return;
+    try {
+      const result = refresh.call(this.source);
+      if (result && typeof (result as Promise<unknown>).catch === 'function') {
+        void (result as Promise<unknown>).catch(() => undefined);
+      }
+    } catch {
+      // Live usage refresh failure keeps the local session fallback.
+    }
+  }
+
   public dispose(): void {
     this.disposed = true;
     this.subscription?.dispose();
     this.subscription = undefined;
+    this.usageSubscription?.dispose();
+    this.usageSubscription = undefined;
     try {
       this.item.hide?.();
     } catch {

@@ -12,8 +12,10 @@ import {
   type NativeToolResult,
 } from './cliSession.js';
 import {
+  REASONING_EFFORTS,
   readConfig,
   type BridgeConfig,
+  type ReasoningEffort,
 } from './config.js';
 import {
   BridgeDiagnostics,
@@ -32,7 +34,9 @@ import {
   buildModelQueryOptions,
   fallbackModelDescriptors,
   modelDescriptorFromName,
+  descriptorsFromMetadata,
   descriptorsFromModelNames,
+  type ModelSelectionOptions,
   type QoderModelDescriptor,
 } from './modelCatalog.js';
 import { descriptorToInformation } from './modelInformation.js';
@@ -48,6 +52,7 @@ import {
 } from './qoderCli.js';
 import { imageDataFromUnknown } from './referenceAdapter.js';
 import type { QoderCreditsSnapshot } from './usageStatusBar.js';
+import { usageSnapshotFromInfo, type UsageSnapshot } from './usagePresentation.js';
 
 export const MAX_NATIVE_SESSIONS = 16;
 
@@ -86,6 +91,9 @@ interface CatalogCacheEntry {
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const FALLBACK_CATALOG_TTL_MS = 5 * 1000;
 const SESSION_TTL_MS = 35 * 60 * 1000;
+const USAGE_TTL_MS = 30 * 1000;
+const MIN_PICKER_CONTEXT_WINDOW = 1_024;
+const MAX_PICKER_CONTEXT_WINDOW = 10_000_000;
 
 type ThinkingPartConstructor = new (value: string) => unknown;
 
@@ -247,19 +255,64 @@ async function resolveCliPromptContent(input: QoderPromptInput): Promise<CliProm
   return '';
 }
 
+
+export interface PickerModelConfiguration {
+  readonly contextWindow?: number;
+  readonly reasoningEffort?: ReasoningEffort;
+}
+
+export function readModelConfiguration(options: unknown): PickerModelConfiguration {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    return {};
+  }
+  const modelConfiguration = (options as Record<string, unknown>).modelConfiguration;
+  if (!modelConfiguration || typeof modelConfiguration !== 'object' || Array.isArray(modelConfiguration)) {
+    return {};
+  }
+  const record = modelConfiguration as Record<string, unknown>;
+  let contextWindow: number | undefined;
+  for (const key of ['contextWindow', 'contextSize']) {
+    const raw = record[key];
+    const parsed = typeof raw === 'number'
+      ? raw
+      : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
+    if (Number.isFinite(parsed)) {
+      const floored = Math.floor(parsed);
+      if (floored >= MIN_PICKER_CONTEXT_WINDOW && floored <= MAX_PICKER_CONTEXT_WINDOW) {
+        contextWindow = floored;
+        break;
+      }
+    }
+  }
+  const rawEffort = typeof record.reasoningEffort === 'string' ? record.reasoningEffort.trim() : '';
+  const reasoningEffort = (REASONING_EFFORTS as readonly string[]).includes(rawEffort)
+    ? rawEffort as ReasoningEffort
+    : undefined;
+  return {
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  };
+}
+
 export class QoderModelProvider implements vscode.Disposable {
   public readonly onDidChangeLanguageModelChatInformation: vscode.Event<void>;
   public readonly onDidChangeCredits: vscode.Event<void>;
+  public readonly onDidChangeUsage: vscode.Event<void>;
   private readonly cli: QoderCliClient;
   private readonly now: () => number;
   private readonly modelsChanged = new vscode.EventEmitter<void>();
   private readonly creditsChanged = new vscode.EventEmitter<void>();
+  private readonly usageChanged = new vscode.EventEmitter<void>();
   private readonly sessions = new Map<string, TrackedNativeSession>();
   private readonly activeSessions = new Set<CliSession>();
   private readonly warnedToolLimits = new Set<number>();
   private catalogCache?: CatalogCacheEntry;
   private catalogLoad?: Promise<QoderCatalogSnapshot>;
   private credits: QoderCreditsSnapshot = { turnCount: 0, totalCredits: 0 };
+  private usageSnapshot?: UsageSnapshot;
+  private usageCacheKey?: string;
+  private usageCacheExpiresAt = 0;
+  private configSubscription?: vscode.Disposable;
   private disposed = false;
 
   constructor(
@@ -274,6 +327,35 @@ export class QoderModelProvider implements vscode.Disposable {
     this.now = options.now ?? (() => Date.now());
     this.onDidChangeLanguageModelChatInformation = this.modelsChanged.event;
     this.onDidChangeCredits = this.creditsChanged.event;
+    this.onDidChangeUsage = this.usageChanged.event;
+    const workspace = vscode.workspace as unknown as {
+      onDidChangeConfiguration?: (listener: (event: { affectsConfiguration: (section: string) => boolean }) => void) => vscode.Disposable;
+    };
+    if (typeof workspace?.onDidChangeConfiguration === 'function') {
+      try {
+        this.configSubscription = workspace.onDidChangeConfiguration((event) => {
+          if (event.affectsConfiguration('qoderBridge.modelOverrides')
+            || event.affectsConfiguration('qoderBridge.maxNativeTools')) {
+            this.notifyConfigurationChanged();
+          } else if (event.affectsConfiguration('qoderBridge.cliPath')) {
+            this.cli.clearCache();
+            this.catalogCache = undefined;
+            this.notifyConfigurationChanged();
+          }
+        });
+      } catch {
+        // Optional host event integration must not prevent provider creation.
+      }
+    }
+  }
+
+  public notifyConfigurationChanged(): void {
+    if (this.disposed) return;
+    try {
+      this.modelsChanged.fire();
+    } catch {
+      // Model metadata refresh must not fail settings updates.
+    }
   }
 
   public async provideLanguageModelChatInformation(
@@ -283,8 +365,10 @@ export class QoderModelProvider implements vscode.Disposable {
     if (this.disposed) return [];
     const config = readConfig();
     const snapshot = await this.getCatalogSnapshot({ allowNetwork: true });
-    return snapshot.models.map((descriptor) =>
-      descriptorToInformation(descriptor, { maxTools: config.maxNativeTools }));
+    return snapshot.models.map((descriptor) => descriptorToInformation(descriptor, {
+      maxTools: config.maxNativeTools,
+      selection: config.modelOverrides[descriptor.id] ?? {},
+    }));
   }
 
   public async provideLanguageModelChatResponse(
@@ -312,7 +396,14 @@ export class QoderModelProvider implements vscode.Disposable {
 
     const modelId = typeof model?.id === 'string' && model.id.trim() ? model.id.trim() : 'Auto';
     const descriptor = this.resolveDescriptor(modelId);
-    const query = buildModelQueryOptions(descriptor, config.modelOverrides[modelId] ?? {});
+    const override = config.modelOverrides[modelId] ?? {};
+    const pickerConfig = readModelConfiguration(options);
+    const modelSelection: ModelSelectionOptions = {
+      contextWindow: pickerConfig.contextWindow ?? override.contextWindow,
+      contextWindowPolicy: pickerConfig.contextWindow !== undefined ? undefined : override.contextWindowPolicy,
+      reasoningEffort: pickerConfig.reasoningEffort ?? override.reasoningEffort,
+    };
+    const query = buildModelQueryOptions(descriptor, modelSelection);
     const contextArg = query.extraArgs['context-window'];
     const reasoningEffort = query.extraArgs['reasoning-effort'];
     const modelOptions: CliModelOptions = {
@@ -485,6 +576,9 @@ export class QoderModelProvider implements vscode.Disposable {
       return this.catalogCache.snapshot;
     }
     if (!allowNetwork) {
+      if (this.catalogCache && this.catalogCache.key === key) {
+        return this.catalogCache.snapshot;
+      }
       return {
         models: fallbackModelDescriptors(),
         loadedFromQoder: false,
@@ -505,7 +599,62 @@ export class QoderModelProvider implements vscode.Disposable {
 
   public async getCliStatus(force = false): Promise<CliStatus> {
     const pat = await this.safeGetPat();
-    return this.cli.status({ force, authKey: authCacheKey(pat) });
+    return this.cli.status({ force, authKey: authCacheKey(pat), authToken: pat });
+  }
+
+  public getUsageSnapshot(): UsageSnapshot | undefined {
+    return this.usageSnapshot;
+  }
+
+  public async refreshUsage(options: { force?: boolean } = {}): Promise<void> {
+    await this.fetchUsageSnapshot(options);
+  }
+
+  public async fetchUsageSnapshot(options: { force?: boolean } = {}): Promise<UsageSnapshot | undefined> {
+    if (this.disposed) return undefined;
+    const cliWithUsage = this.cli as unknown as {
+      getUsageInfo?: (request: { force?: boolean; authKey?: string; authToken?: string }) => Promise<unknown>;
+    };
+    if (typeof cliWithUsage.getUsageInfo !== 'function') {
+      return undefined;
+    }
+    const config = readConfig();
+    let cliPathKey: string;
+    try {
+      cliPathKey = this.cli.resolveCliPath();
+    } catch {
+      cliPathKey = `missing:${config.cliPath}`;
+    }
+    const pat = await this.safeGetPat();
+    const key = `${cliPathKey}\0${authCacheKey(pat)}`;
+    const now = this.now();
+    if (!options.force && this.usageSnapshot && this.usageCacheKey === key && now < this.usageCacheExpiresAt) {
+      return this.usageSnapshot;
+    }
+    try {
+      const raw = await cliWithUsage.getUsageInfo({
+        force: options.force === true,
+        authKey: authCacheKey(pat),
+        authToken: pat,
+      });
+      const snapshot = usageSnapshotFromInfo(raw);
+      if (!snapshot) return undefined;
+      this.usageSnapshot = snapshot;
+      this.usageCacheKey = key;
+      this.usageCacheExpiresAt = this.now() + USAGE_TTL_MS;
+      try {
+        this.usageChanged.fire();
+      } catch {
+        // Usage indicator refresh must not fail usage fetching.
+      }
+      return snapshot;
+    } catch (error) {
+      this.createDiagnostics().event('usage_unavailable', {
+        status: 'fallback',
+        ...errorMetadata(error),
+      });
+      return undefined;
+    }
   }
 
   public async getProbeInfo(force = false): Promise<CliProbeInfo> {
@@ -521,14 +670,27 @@ export class QoderModelProvider implements vscode.Disposable {
   }
 
   public resetCredits(): void {
-    if (this.credits.turnCount === 0 && this.credits.totalCredits === 0 && this.credits.lastCredits === undefined) {
-      return;
-    }
+    const hadCredits = this.credits.turnCount !== 0
+      || this.credits.totalCredits !== 0
+      || this.credits.lastCredits !== undefined;
+    const hadUsage = this.usageSnapshot !== undefined;
     this.credits = { turnCount: 0, totalCredits: 0 };
-    try {
-      this.creditsChanged.fire();
-    } catch {
-      // Status bar refresh must not fail account changes.
+    this.usageSnapshot = undefined;
+    this.usageCacheKey = undefined;
+    this.usageCacheExpiresAt = 0;
+    if (hadCredits) {
+      try {
+        this.creditsChanged.fire();
+      } catch {
+        // Status bar refresh must not fail account changes.
+      }
+    }
+    if (hadUsage) {
+      try {
+        this.usageChanged.fire();
+      } catch {
+        // Status bar refresh must not fail account changes.
+      }
     }
   }
 
@@ -543,10 +705,16 @@ export class QoderModelProvider implements vscode.Disposable {
       void session.close().catch(() => undefined);
     }
     this.catalogCache = undefined;
+    this.usageSnapshot = undefined;
+    this.usageCacheKey = undefined;
+    this.usageCacheExpiresAt = 0;
+    this.configSubscription?.dispose();
+    this.configSubscription = undefined;
     this.cli.clearCache();
     try {
       this.modelsChanged.dispose();
       this.creditsChanged.dispose();
+      this.usageChanged.dispose();
     } catch {
       // Event emitter cleanup must not interrupt extension disposal.
     }
@@ -559,11 +727,37 @@ export class QoderModelProvider implements vscode.Disposable {
   ): Promise<QoderCatalogSnapshot> {
     const diagnostics = this.createDiagnostics();
     const now = this.now();
+    const cliWithCatalog = this.cli as unknown as {
+      listModelCatalog?: (request: { force?: boolean; authKey?: string; authToken?: string }) => Promise<readonly unknown[]>;
+    };
+    let models: QoderModelDescriptor[] | undefined;
+    if (typeof cliWithCatalog.listModelCatalog === 'function') {
+      try {
+        const entries = await cliWithCatalog.listModelCatalog({
+          force,
+          authKey: authCacheKey(pat),
+          authToken: pat,
+        });
+        const parsed = descriptorsFromMetadata(entries);
+        if (parsed.length > 0) {
+          models = parsed;
+        } else {
+          diagnostics.event('model_catalog_sdk_fallback', { status: 'fallback' });
+        }
+      } catch (error) {
+        diagnostics.event('model_catalog_sdk_fallback', {
+          status: 'fallback',
+          ...errorMetadata(error),
+        });
+      }
+    }
     try {
-      const names = await this.cli.listModels({ force, authKey: authCacheKey(pat) });
-      const models = descriptorsFromModelNames(names);
-      if (models.length === 0) {
-        throw new Error('qodercli listed no models.');
+      if (!models) {
+        const names = await this.cli.listModels({ force, authKey: authCacheKey(pat), authToken: pat });
+        models = descriptorsFromModelNames(names);
+        if (models.length === 0) {
+          throw new Error('qodercli listed no models.');
+        }
       }
       const snapshot: QoderCatalogSnapshot = {
         models,

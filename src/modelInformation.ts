@@ -1,16 +1,38 @@
 import type * as vscode from 'vscode';
-import type { QoderModelDescriptor } from './modelCatalog.js';
+import {
+  DEFAULT_OUTPUT_TOKENS,
+  formatTokenCount,
+  effectiveInputTokens,
+  resolveContextWindow,
+  type ModelSelectionOptions,
+  type QoderModelDescriptor,
+} from './modelCatalog.js';
+
+export interface ModelConfigurationProperty {
+  readonly type: 'string' | 'number' | 'boolean';
+  readonly title?: string;
+  readonly enum?: readonly (string | number)[];
+  readonly enumItemLabels?: readonly string[];
+  readonly enumDescriptions?: readonly string[];
+  readonly default?: string | number | boolean;
+  readonly group?: string;
+}
+
+export interface ModelConfigurationSchema {
+  readonly properties: Record<string, ModelConfigurationProperty>;
+}
 
 /**
- * The extra metadata is consumed by Copilot Chat's native model picker.
- * It is not present in the older VS Code type definitions used to build the
- * extension, so keep it in our local provider type.
+ * The extra metadata is consumed by newer VS Code model pickers.
+ * It is not present in the VS Code 1.106 type definitions used to build the
+ * extension, so keep it in our local provider type and populate it safely.
  */
 export interface QoderModelInformation
   extends vscode.LanguageModelChatInformation {
   readonly qoderId: string;
   readonly description?: string;
   readonly maxContextWindow?: number;
+  readonly maxContextWindowTokens?: number;
   readonly defaultContextWindow?: number;
   readonly availableContextWindows?: readonly number[];
   readonly isDefault?: boolean;
@@ -21,12 +43,107 @@ export interface QoderModelInformation
   readonly supportsDisabled?: boolean;
   readonly priceFactor?: number;
   readonly tags?: readonly string[];
+  readonly configurationSchema?: ModelConfigurationSchema;
   readonly isBYOK: true;
   readonly isUserSelectable: true;
 }
 
 export interface DescriptorToInformationOptions {
   readonly maxTools?: number;
+  readonly selection?: ModelSelectionOptions;
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  auto: '自动（模型默认）',
+  off: '关闭',
+  minimal: '最低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高',
+};
+
+function effortLabel(effort: string, defaultEffort?: string): string {
+  if (effort === 'auto' && defaultEffort) return `自动（模型默认：${defaultEffort}）`;
+  return EFFORT_LABELS[effort] ?? effort;
+}
+
+function effortDescription(effort: string, defaultEffort?: string): string {
+  if (effort === 'auto') {
+    return defaultEffort ? `使用模型默认推理强度：${defaultEffort}` : '使用模型默认推理强度';
+  }
+  if (effort === 'off') return '关闭推理强度设置';
+  return `推理强度设为 ${effort}`;
+}
+
+function configurationSchemaFor(
+  descriptor: QoderModelDescriptor,
+  effectiveContext: number | undefined,
+  selection: ModelSelectionOptions,
+): ModelConfigurationSchema | undefined {
+  const properties: Record<string, ModelConfigurationProperty> = {};
+
+  const contextCandidates = new Set<number>();
+  for (const window of descriptor.availableContextWindows ?? []) {
+    if (Number.isFinite(window) && window > 0) contextCandidates.add(Math.floor(window));
+  }
+  if (descriptor.defaultContextWindow && descriptor.defaultContextWindow > 0) {
+    contextCandidates.add(Math.floor(descriptor.defaultContextWindow));
+  }
+  if (effectiveContext && effectiveContext > 0) {
+    contextCandidates.add(Math.floor(effectiveContext));
+  }
+  const contextOptions = [...contextCandidates].sort((left, right) => left - right);
+  if (contextOptions.length > 1) {
+    properties.contextWindow = {
+      type: 'number',
+      title: '上下文窗口',
+      enum: contextOptions,
+      enumItemLabels: contextOptions.map((value) => formatTokenCount(value)),
+      enumDescriptions: contextOptions.map((value) => {
+        if (descriptor.defaultContextWindow === value) return '模型默认上下文窗口';
+        if (descriptor.maxContextWindow === value) return '模型最大上下文窗口';
+        return `上下文窗口 ${formatTokenCount(value)}`;
+      }),
+      default: effectiveContext && contextOptions.includes(effectiveContext)
+        ? effectiveContext
+        : contextOptions[0],
+      group: 'tokens',
+    };
+  }
+
+  const effortCandidates = ['auto'];
+  for (const effort of descriptor.efforts ?? []) {
+    if (effort && effort !== 'auto' && !effortCandidates.includes(effort)) effortCandidates.push(effort);
+  }
+  if ((descriptor.supportsDisabled === true || descriptor.efforts?.includes('off') === true)
+    && !effortCandidates.includes('off')) {
+    effortCandidates.push('off');
+  }
+  const overrideEffort = selection.reasoningEffort;
+  if (overrideEffort && overrideEffort !== 'auto'
+    && descriptor.efforts === undefined
+    && !effortCandidates.includes(overrideEffort)) {
+    effortCandidates.push(overrideEffort);
+  }
+  if (effortCandidates.length > 1) {
+    const effectiveEffort = overrideEffort && overrideEffort !== 'auto' && effortCandidates.includes(overrideEffort)
+      ? overrideEffort
+      : 'auto';
+    properties.reasoningEffort = {
+      type: 'string',
+      title: '推理强度',
+      enum: effortCandidates,
+      enumItemLabels: effortCandidates.map((effort) => effortLabel(effort, descriptor.defaultEffort)),
+      enumDescriptions: effortCandidates.map((effort) => effortDescription(effort, descriptor.defaultEffort)),
+      default: effectiveEffort,
+      group: 'navigation',
+    };
+  }
+
+  if (Object.keys(properties).length === 0) return undefined;
+  return { properties };
 }
 
 export function descriptorToInformation(
@@ -34,12 +151,18 @@ export function descriptorToInformation(
   options: DescriptorToInformationOptions = {},
 ): QoderModelInformation {
   const maxTools = options.maxTools;
+  const selection = options.selection ?? {};
   const toolCalling =
     descriptor.toolCalling === false
       ? false
       : maxTools !== undefined && Number.isFinite(maxTools) && maxTools > 0
         ? Math.floor(maxTools)
         : descriptor.toolCalling ?? true;
+  const outputTokens = descriptor.maxOutputTokens > 0 ? descriptor.maxOutputTokens : DEFAULT_OUTPUT_TOKENS;
+  const effectiveContext = resolveContextWindow(descriptor, selection);
+  const maxInputTokens = effectiveInputTokens(descriptor, selection);
+  const maxContextWindowTokens = effectiveContext ?? descriptor.maxContextWindow;
+  const configurationSchema = configurationSchemaFor(descriptor, effectiveContext, selection);
   return {
     id: descriptor.id,
     qoderId: descriptor.id,
@@ -47,8 +170,8 @@ export function descriptorToInformation(
     description: descriptor.description,
     family: 'qoder-agent',
     version: descriptor.id,
-    maxInputTokens: descriptor.maxInputTokens,
-    maxOutputTokens: descriptor.maxOutputTokens,
+    maxInputTokens,
+    maxOutputTokens: outputTokens,
     isBYOK: true,
     isUserSelectable: true,
     capabilities: {
@@ -59,7 +182,8 @@ export function descriptorToInformation(
     },
     detail: descriptor.detail,
     tooltip: descriptor.tooltip,
-    maxContextWindow: descriptor.maxContextWindow,
+    maxContextWindow: maxContextWindowTokens,
+    maxContextWindowTokens,
     defaultContextWindow: descriptor.defaultContextWindow,
     availableContextWindows: descriptor.availableContextWindows,
     isDefault: descriptor.isDefault,
@@ -70,5 +194,6 @@ export function descriptorToInformation(
     supportsDisabled: descriptor.supportsDisabled,
     priceFactor: descriptor.priceFactor,
     tags: descriptor.tags,
+    ...(configurationSchema ? { configurationSchema } : {}),
   };
 }

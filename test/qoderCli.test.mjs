@@ -211,3 +211,158 @@ test('surfaces actionable CLI failures for status and model listing', async () =
     rmSync(fake.dir, { recursive: true, force: true });
   }
 });
+
+test('reads real model metadata and usage through qodercli --sdk and caches them', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'sdk.jsonl');
+  let now = 10_000;
+  try {
+    const env = {
+      ...process.env,
+      FAKE_QODER_ARGS_FILE: recordFile,
+      FAKE_QODER_SDK_FAIL_METHODS: '',
+    };
+    const client = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => env,
+      now: () => now,
+    });
+    const models = await client.listModelCatalog({ authKey: 'local', authToken: 'super-secret-pat-value' });
+    assert.deepEqual(models.map((model) => model.value), ['auto', 'gmodel', 'eff']);
+    const sdkRecords = fake.readRecords(recordFile).filter((record) => record.sdk === true);
+    assert.ok(sdkRecords.some((record) => record.event === 'spawn' && record.args.includes('--sdk')));
+    const init = sdkRecords.find((record) => record.event === 'request' && record.subtype === 'daemon.initialize');
+    assert.equal(init?.authType, 'accessToken');
+    assert.equal(init?.hasAccessToken, true);
+    const modelsRequest = sdkRecords.find((record) => record.subtype === 'daemon.get_models');
+    assert.equal(modelsRequest?.fetchStrategy, 'live');
+    assert.equal(JSON.stringify(fake.readRecords(recordFile)).includes('super-secret-pat-value'), false);
+
+    const spawnCount = () => fake.readRecords(recordFile)
+      .filter((record) => record.sdk === true && record.event === 'spawn').length;
+    assert.equal(spawnCount(), 1);
+    await client.listModelCatalog({ authKey: 'local', authToken: 'super-secret-pat-value' });
+    assert.equal(spawnCount(), 1);
+    await client.listModelCatalog({ authKey: 'pat:other', authToken: 'super-secret-pat-value' });
+    assert.equal(spawnCount(), 2);
+    await client.listModelCatalog({ authKey: 'local', force: true, authToken: 'super-secret-pat-value' });
+    assert.equal(spawnCount(), 3);
+
+    const usage = await client.getUsageInfo({ authKey: 'local', authToken: 'super-secret-pat-value' });
+    assert.equal(usage.usage.orgResourcePackage.remaining, 8498);
+    const usageSpawns = () => fake.readRecords(recordFile)
+      .filter((record) => record.sdk === true && record.event === 'spawn').length;
+    const before = usageSpawns();
+    await client.getUsageInfo({ authKey: 'local', authToken: 'super-secret-pat-value' });
+    assert.equal(usageSpawns(), before);
+    now += 30_000 + 1;
+    await client.getUsageInfo({ authKey: 'local', authToken: 'super-secret-pat-value' });
+    assert.equal(usageSpawns(), before + 1);
+
+    client.clearCache();
+    await client.listModelCatalog({ authKey: 'local', authToken: 'super-secret-pat-value' });
+    assert.equal(usageSpawns(), before + 2);
+  } finally {
+    rmSync(fake.dir, { recursive: true, force: true });
+  }
+});
+
+test('uses local qodercli auth in --sdk when no PAT is supplied', async () => {
+  const fake = createFakeQoderCli();
+  const recordFile = join(fake.dir, 'sdk-local.jsonl');
+  try {
+    const env = { ...process.env, FAKE_QODER_ARGS_FILE: recordFile };
+    const client = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => env,
+    });
+    await client.listModelCatalog({ authKey: 'local' });
+    const init = fake.readRecords(recordFile)
+      .find((record) => record.event === 'request' && record.subtype === 'daemon.initialize');
+    assert.equal(init?.authType, 'qodercli');
+    assert.equal(init?.hasAccessToken, false);
+  } finally {
+    rmSync(fake.dir, { recursive: true, force: true });
+  }
+});
+
+test('surfaces sanitized --sdk failures and supports unsupported or hanging CLI versions', async () => {
+  const fake = createFakeQoderCli();
+  try {
+    const failingEnv = {
+      ...process.env,
+      FAKE_QODER_SDK_FAIL_METHODS: 'initialize',
+    };
+    const failing = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => failingEnv,
+    });
+    await assert.rejects(
+      () => failing.listModelCatalog({ authKey: 'local' }),
+      /qodercli --sdk failed \(UNSUPPORTED\): sdk initialize unsupported/,
+    );
+
+    const methodEnv = {
+      ...process.env,
+      FAKE_QODER_SDK_FAIL_METHODS: 'get_usage_info',
+    };
+    const methodClient = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => methodEnv,
+    });
+    await assert.rejects(
+      () => methodClient.getUsageInfo({ authKey: 'local' }),
+      /qodercli --sdk failed \(UNAVAILABLE\): usage unavailable/,
+    );
+
+    const unsupportedEnv = {
+      ...process.env,
+      FAKE_QODER_SDK_UNSUPPORTED: '1',
+      FAKE_QODER_SDK_STDERR: 'unsupported user@example.com Bearer sekret-token-value',
+    };
+    const unsupported = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => unsupportedEnv,
+    });
+    await assert.rejects(
+      () => unsupported.listModelCatalog({ authKey: 'local' }),
+      (error) => {
+        assert.match(error.message, /qodercli --sdk exited before completing \(2\): unsupported/);
+        assert.equal(error.message.includes('user@example.com'), false);
+        assert.equal(error.message.includes('sekret-token-value'), false);
+        assert.match(error.message, /\[redacted-email\]/);
+        return true;
+      },
+    );
+
+    const hangEnv = {
+      ...process.env,
+      FAKE_QODER_SDK_HANG: '1',
+      FAKE_QODER_IGNORE_SIGTERM: '1',
+    };
+    const hanging = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => hangEnv,
+      timeoutMs: 1000,
+    });
+    await assert.rejects(
+      () => hanging.getUsageInfo({ authKey: 'local' }),
+      /qodercli --sdk timed out after 1s/,
+    );
+
+    const invalidEnv = {
+      ...process.env,
+      FAKE_QODER_SDK_USAGE_JSON: 'null',
+    };
+    const invalid = new QoderCliClient({
+      configuredPath: () => fake.cliPath,
+      env: () => invalidEnv,
+    });
+    await assert.rejects(
+      () => invalid.getUsageInfo({ authKey: 'local' }),
+      /unexpected payload/,
+    );
+  } finally {
+    rmSync(fake.dir, { recursive: true, force: true });
+  }
+});
