@@ -36,7 +36,7 @@ test('the Marketplace and tab icons share a simple vector identity', () => {
 test('manifest targets native VS Code chat through qodercli without runtime dependencies', () => {
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   assert.equal(manifest.name, 'qoder-vscode-bridge');
-  assert.equal(manifest.version, '2.0.0');
+  assert.equal(manifest.version, '2.0.1');
   assert.equal(manifest.engines.vscode, '>=1.106.0');
   assert.equal(manifest.main, './out/extension.js');
   assert.equal(manifest.dependencies, undefined);

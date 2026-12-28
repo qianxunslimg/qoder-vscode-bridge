@@ -2,7 +2,7 @@
   "name": "qoder-vscode-bridge",
   "displayName": "Qoder Team Bridge for VS Code Chat",
   "description": "An unofficial VS Code companion for Qoder Team and business accounts, bringing Qoder models into VS Code native Chat through qodercli and a loopback MCP server.",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "publisher": "qianxunslimg",
   "icon": "media/icon.png",
   "license": "MIT",
